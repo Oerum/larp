@@ -2153,7 +2153,7 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
 }
 #[cfg(test)]
 mod names_the_same_tests {
-    use super::{OWED, names_the_same};
+    use super::{OWED, names_the_same, sized_for};
     use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
 
     fn entry(k: u32, class: u32) -> u32 {
@@ -2186,6 +2186,19 @@ mod names_the_same_tests {
         assert!(!names_the_same(&now, &now, 6));
         assert!(!names_the_same(&now, &now, 8));
         assert!(names_the_same(&now, &now, 7));
+    }
+
+    /// The words and the places are read and written by an entry's index
+    /// in the same build: a list before whose sizes are not a whole build's
+    /// for the table does not carry either.
+    #[test]
+    fn words_or_places_of_another_size_do_not_carry() {
+        assert!(sized_for(7, 7, 7));
+        assert!(sized_for(0, 1, 1));
+        assert!(!sized_for(7, 6, 6));
+        assert!(!sized_for(7, 8, 8));
+        assert!(!sized_for(7, 7, 6));
+        assert!(!sized_for(0, 0, 0));
     }
 }
 
@@ -2287,6 +2300,15 @@ fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
     entries.len() == before.len()
         && records == entries.len()
         && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+}
+
+/// Whether the words of the list before, and the places of their entries,
+/// are sized as a whole build sizes them for a table of `count` slots (a
+/// word and a place for each slot, one of each for an empty table). A build
+/// from the list before reads and writes both by an entry's index, so a
+/// list whose sizes are others is built whole, as one short of records is.
+fn sized_for(count: u32, words: usize, at: usize) -> bool {
+    words == count.max(1) as usize && at == words
 }
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
@@ -5616,20 +5638,23 @@ impl State {
             let count = tablefill::entries(described, &mut built.entries)?;
             if from_before
                 && built.entries.len() == built.before.len()
-                && built.records.len() != built.entries.len()
+                && (built.records.len() != built.entries.len()
+                    || !sized_for(count, built.words.len(), built.at.len()))
             {
                 // (Issue 3844: such a build wrote a record past the end.)
                 once!(
                     entries = built.entries.len(),
                     records = built.records.len(),
                     words = built.words.len(),
+                    at = built.at.len(),
                     count,
-                    "descriptor tables: the list before holds no record for some entry; built whole (said once)"
+                    "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
                 );
             }
             let from_before = from_before
                 && count == built.count
-                && names_the_same(&built.entries, &built.before, built.records.len());
+                && names_the_same(&built.entries, &built.before, built.records.len())
+                && sized_for(count, built.words.len(), built.at.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
