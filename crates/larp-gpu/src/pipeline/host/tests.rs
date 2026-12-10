@@ -273,3 +273,96 @@ fn hoisted_user_data_takes_the_first_root_indices_in_stage_order() {
         assert_eq!(unsafe { p.Anonymous.Constants.Num32BitValues }, dwords);
     }
 }
+
+#[test]
+fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    // Provably read-only layer root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`) get
+    // DATA_STATIC_WHILE_SET_AT_EXECUTE.
+    for slot in [
+        larp_shader::emit::SLOT_STRIDES,
+        larp_shader::emit::SLOT_SHIFTS,
+    ] {
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        );
+    }
+    // Title root CBVs stay DATA_VOLATILE (256B-aligned CBVs can bind GPU-owned
+    // mutable `shadow.buffer` memory across cached `Sent` bindings).
+    for slot in [0u8, 1, 7, 15] {
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        );
+    }
+    // `SLOT_MEMORY` (concurrently mutated shared CPU directory), title root SRVs,
+    // and RTAS root SRVs stay DATA_VOLATILE.
+    for slot in [
+        0u8,
+        3,
+        larp_shader::emit::SLOT_MEMORY,
+        larp_shader::emit::sites::SLOT_RTAS,
+        larp_shader::emit::sites::SLOT_RTAS + 1,
+    ] {
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        );
+    }
+    // All UAVs stay DATA_VOLATILE (never static), even if a UAV ever shared a
+    // numeric slot with `SLOT_STRIDES` or `SLOT_SHIFTS`.
+    for slot in [
+        0u8,
+        larp_shader::emit::SLOT_STRIDES,
+        larp_shader::emit::SLOT_SHIFTS,
+        larp_shader::emit::SLOT_FAULTS,
+        larp_shader::emit::sites::SLOT_RT_COUNTS,
+        crate::rt::SLOT_POOL,
+    ] {
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        );
+    }
+
+    // Verify D3D12SerializeVersionedRootSignature accepts a combined root signature
+    // containing static layer SRVs, volatile CBV, volatile title/memory SRV, and volatile UAV.
+    let params = [
+        (D3D12_ROOT_PARAMETER_TYPE_CBV, 0u8),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_STRIDES),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_SHIFTS),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_MEMORY),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, 1u8),
+        (D3D12_ROOT_PARAMETER_TYPE_UAV, larp_shader::emit::SLOT_FAULTS),
+    ]
+    .map(|(kind, slot)| D3D12_ROOT_PARAMETER1 {
+        ParameterType: kind,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: u32::from(slot),
+                RegisterSpace: 1,
+                Flags: super::root_descriptor_flags(kind, slot),
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    });
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                ..Default::default()
+            },
+        },
+    };
+    let mut blob = None;
+    let mut err = None;
+    // SAFETY: valid versioned root signature description on stack.
+    let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) };
+    assert!(res.is_ok(), "root signature serialization failed: {res:?}");
+    assert!(blob.is_some());
+}
