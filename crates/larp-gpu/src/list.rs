@@ -488,6 +488,10 @@ fn cut_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_kept(current);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -596,6 +600,10 @@ fn end_at_write_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    list.state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .flush_kept(current);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -961,6 +969,9 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
+        // SAFETY: the title passes one of our lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }

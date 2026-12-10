@@ -267,6 +267,8 @@
         "setting.decoration_texture_shift.label": "Dekor-Textur-Stufe",
         "setting.deepsurface_quality.about": "Qualität tiefer Oberflächen (verformbarer Schnee, Schlamm, Sand).",
         "setting.deepsurface_quality.label": "Tiefe Oberflächen",
+        "setting.depth_of_field.about": "Die Tiefenschärfe des Spiels. Aus überspringt die indirekte Composite-Überblendung (Build 1.0.2.1).",
+        "setting.depth_of_field.label": "Tiefenschärfe",
         "setting.desired_fps.about": "Eine vom Titel neben dem Limit gehaltene Bildrate; kein Leser gefunden.",
         "setting.desired_fps.label": "Ziel-Bildrate",
         "setting.directional_screen_space_shadow_quality.about": "Qualität der Bildschirmraum-Sonnenschatten.",

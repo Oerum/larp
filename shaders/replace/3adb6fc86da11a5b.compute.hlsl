@@ -86,9 +86,9 @@ RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 48; sites 2, 3).
 RaytracingAccelerationStructure scene1 : register(t249, space1);
 // The queries of sites 1, 2 and 3.
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _q1;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _q2;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _q3;
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q1;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q2;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q3;
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }

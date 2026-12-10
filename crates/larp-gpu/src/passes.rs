@@ -300,7 +300,7 @@ counted!(
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|(s, _)| *s == signature as usize)
+            .rfind(|(s, _)| *s == signature as usize)
             .map(|(_, kind)| D3D12_INDIRECT_ARGUMENT_TYPE(*kind));
         match kind {
             Some(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) => end(this, DISPATCH_INDIRECT),

@@ -78,7 +78,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.image", &["gamma", "exposure", "depth_of_field"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -1748,6 +1748,21 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn display_tab_includes_depth_of_field_toggle() {
+        let display = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.display")
+            .expect("display tab");
+        assert!(
+            display
+                .1
+                .iter()
+                .any(|(section, items)| *section == "look.section.image" && items.contains(&"depth_of_field"))
+        );
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "depth_of_field"));
     }
 
     #[test]

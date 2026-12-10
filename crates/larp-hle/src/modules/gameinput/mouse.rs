@@ -2981,27 +2981,44 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+/// Keyboard-driving mode for button and lean overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrivingMode {
+    /// Not driving (on foot, passenger, aircraft, `keyboard_driving = 0`, or `F5`).
+    Off,
+    /// Driver's seat of a non-car vehicle (bike, boat, or unknown model): Shift and Ctrl lean.
+    LeanVehicle,
+    /// Driver's seat of a verified car (`veh_type == 0`): Ctrl keeps its bound button instead of leaning.
+    Car,
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
-    driving: bool,
+    driving_mode: DrivingMode,
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
+    let driving = driving_mode != DrivingMode::Off;
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     let in_vehicle = driving;
-    // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
-    // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    // At the wheel Shift / Ctrl lean on bikes and boats (cars keep Ctrl on its
+    // bound button so Classic PC's B works in car menus, phone, and ducking),
+    // and the configurable handbrake key (default Space) acts as Xbox A
+    // handbrake instead of its on-foot binding — all yielding back in
+    // Cinematic / non-gameplay vehicle cameras (Auto Drive, bodyshop menus).
+    let shift_key = |vk: u8| matches!(vk, 0x10 | 0xA0 | 0xA1);
+    let ctrl_key = |vk: u8| matches!(vk, 0x11 | 0xA2 | 0xA3);
+    let lean_up_active = driving && !cinematic;
+    let lean_down_active = driving_mode == DrivingMode::LeanVehicle && !cinematic;
+    let handbrake_active = lean_up_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && lean_key(vk))
+            !(lean_up_active && shift_key(vk))
+                && !(lean_down_active && ctrl_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
@@ -3058,10 +3075,12 @@ fn eval_buttons(
     buttons
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_driving_overrides(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
+    car_driver: bool,
     radial_wheel_active: bool,
     cinematic: bool,
     buttons: &mut u32,
@@ -3083,10 +3102,11 @@ fn apply_driving_overrides(
             0.0
         }
     };
-    // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
-    // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
-    // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
-    // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
+    // Move up / down are gas / brake, Shift / Ctrl lean on bikes and boats
+    // (cars do not hijack Ctrl for lean-back), and the handbrake key sends A
+    // (in `eval_buttons`). In normal driving, LMB fires RB without RMB strobing
+    // the LB wheel; in Cinematic / non-gameplay vehicle cameras, RMB / LMB stay
+    // LT / RT and `left_y` is left intact so menu navigation and Auto Drive work.
     if cinematic {
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
         *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
@@ -3096,8 +3116,8 @@ fn apply_driving_overrides(
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
+        *left_y = on(0x10) - if car_driver { 0.0 } else { on(0x11) };
     }
-    *left_y = on(0x10) - on(0x11);
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3177,7 +3197,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
         }
     }
     free.walk_vks.clear();
-    eval_buttons(&free, keys, mb_free, false, false, direct_active)
+    eval_buttons(&free, keys, mb_free, DrivingMode::Off, false, direct_active)
 }
 
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
@@ -3290,12 +3310,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
-        crate::vehicle::seat()
-    } else {
-        crate::vehicle::Seat::None
-    };
+    let (seat, car_driver) =
+        if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
+            crate::vehicle::seat_and_car_driver()
+        } else {
+            (crate::vehicle::Seat::None, false)
+        };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let driving_mode = if !driving {
+        DrivingMode::Off
+    } else if car_driver {
+        DrivingMode::Car
+    } else {
+        DrivingMode::LeanVehicle
+    };
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -3324,7 +3352,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(&cfg, keys, mb, driving_mode, cinematic, direct_active)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -3349,6 +3377,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &cfg,
             keys,
             mb,
+            car_driver,
             wheel_open,
             cinematic,
             &mut buttons,
@@ -3708,15 +3737,15 @@ mod tests {
         b.horn_vks = vec![b'G'];
         b.radio_vks = vec![b'Q'];
         // On foot: Q is cover (RB), G does nothing.
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, DrivingMode::Off, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, DrivingMode::Off, false, false), 0);
         // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, DrivingMode::LeanVehicle, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, DrivingMode::LeanVehicle, false, false), LEFT);
         b.headlights_vks = vec![b'H'];
         // On foot H does nothing; driving, H is headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, DrivingMode::Off, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, DrivingMode::LeanVehicle, false, false), X);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -3732,7 +3761,7 @@ mod tests {
     #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, DrivingMode::Off, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
         // Space jumps (A), it does not melee (X).
@@ -3753,17 +3782,17 @@ mod tests {
         assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
         // Tab can stay held while the mouse switches panels (LB + RB).
         assert_eq!(
-            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, false, false, false),
+            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, DrivingMode::Off, false, false),
             LEFT_SHOULDER | RIGHT_SHOULDER,
         );
-        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, DrivingMode::Off, false, false), RIGHT_SHOULDER);
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
         // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, DrivingMode::Car, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, DrivingMode::Car, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, DrivingMode::Car, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, DrivingMode::Car, false, false), X);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
@@ -3991,14 +4020,14 @@ mod tests {
     fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
         // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
-        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, DrivingMode::Off, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&def, &[], MB_X1, DrivingMode::Off, false, false), LEFT_SHOULDER);
 
         // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
         let map = parse_ini_text("focus = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, DrivingMode::Off, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, DrivingMode::Off, false, false), RIGHT_SHOULDER);
         assert_eq!(parse_vk("Mouse4"), Some(0x05));
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
@@ -4015,18 +4044,18 @@ mod tests {
         // `melee = Mouse4`: Mouse4 presses X (melee), not the LB fallback.
         let map = parse_ini_text("melee = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, DrivingMode::Off, false, false), X);
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, DrivingMode::Off, false, false), 0);
     }
 
     #[test]
     fn melee_adds_a_key_for_x_beside_jump() {
-        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
-        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, DrivingMode::Off, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, DrivingMode::Off, false, false);
         // An explicit X binding and a separate melee binding both emit X.
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
         assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
@@ -4045,7 +4074,7 @@ mod tests {
     #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
-        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
+        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, DrivingMode::Car, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
         assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
     }
@@ -4054,15 +4083,15 @@ mod tests {
     fn driving_rmb_does_not_strobe_lb_while_lmb_fires_rb() {
         let cfg = default_bindings();
         let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_RIGHT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_RIGHT, true, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!(buttons & LEFT_SHOULDER, 0, "RMB must not press LB while driving");
         assert_eq!(lt, 0.0, "RMB must not apply brake trigger in keyboard driving");
 
-        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB should press RB while driving");
 
         let mut wheel_buttons = 0u32;
-        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, true, true, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!(
             wheel_buttons & RIGHT_SHOULDER,
             0,
@@ -4071,7 +4100,7 @@ mod tests {
 
         // In Cinematic Camera, RMB / LMB stay LT / RT for Auto Drive speed controls.
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, true, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
     }
 
@@ -4079,9 +4108,9 @@ mod tests {
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
-        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
+        let mut buttons = eval_buttons(&cfg, &keys, 0, DrivingMode::LeanVehicle, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &keys, 0, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
         assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
     }
@@ -4092,19 +4121,98 @@ mod tests {
         cfg.buttons.push((b'G', X));
         let space = [ks(0x20)];
         // On foot: Space remains X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, DrivingMode::Off, false, false), X);
         // Normal driving: Space becomes A (Handbrake) and suppresses X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &space, 0, DrivingMode::Car, false, false), A);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
-        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
+        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, DrivingMode::Car, false, false), A | X);
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, DrivingMode::Car, true, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
         mb_cfg.handbrake_vk = 0x05;
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, DrivingMode::Off, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, DrivingMode::Car, false, false), A);
+    }
+
+    #[test]
+    fn driving_in_car_keeps_ctrl_binding_without_lean() {
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        for vk in [0x11u8, 0xA2, 0xA3] {
+            let keys = [ks(b'W'), ks(vk)];
+            let mut buttons = eval_buttons(&classic, &keys, 0, DrivingMode::Car, false, false);
+            assert_ne!(
+                buttons & B,
+                0,
+                "Classic PC Ctrl (0x{vk:02X}) must emit Xbox B in cars"
+            );
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 1.0);
+            apply_driving_overrides(&classic, &keys, 0, true, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!((lt, rt, ly), (0.0, 1.0, 0.0), "Ctrl in a car must not push left_y down");
+        }
+        // Shift stays suppressed in normal car driving (avoids accidental LS horn) and still pitches forward.
+        let shift = [ks(0xA0)];
+        let mut buttons = eval_buttons(&classic, &shift, 0, DrivingMode::Car, false, false);
+        assert_eq!(buttons & LEFT_STICK, 0, "Classic PC Shift must stay suppressed in normal car driving");
+        let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(&classic, &shift, 0, true, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(ly, 1.0);
+        // Modern PC Ctrl (LS) also keeps its bound button in cars without leaning back.
+        let modern = default_bindings();
+        assert_ne!(
+            eval_buttons(&modern, &[ks(0xA2)], 0, DrivingMode::Car, false, false) & LEFT_STICK,
+            0,
+            "Modern PC Ctrl must keep its LS binding in cars"
+        );
+    }
+
+    #[test]
+    fn driving_in_non_car_keeps_shift_and_ctrl_lean() {
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        for vk in [0x11u8, 0xA2, 0xA3] {
+            let ctrl = [ks(vk)];
+            let mut buttons = eval_buttons(&classic, &ctrl, 0, DrivingMode::LeanVehicle, false, false);
+            assert_eq!(
+                buttons & B,
+                0,
+                "Ctrl (0x{vk:02X}) must stay suppressed for lean on bikes/boats"
+            );
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&classic, &ctrl, 0, false, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, -1.0, "Ctrl must lean back on bikes/boats");
+        }
+        // Modern PC Ctrl (LS) is also suppressed for lean on bikes/boats.
+        let modern = default_bindings();
+        assert_eq!(
+            eval_buttons(&modern, &[ks(0xA2)], 0, DrivingMode::LeanVehicle, false, false) & LEFT_STICK,
+            0
+        );
+    }
+
+    #[test]
+    fn cinematic_vehicle_camera_yields_shift_and_ctrl_and_keeps_left_y() {
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        for (mode, car_driver) in [(DrivingMode::Car, true), (DrivingMode::LeanVehicle, false)] {
+            for vk in [0x11u8, 0xA2, 0xA3] {
+                let ctrl = [ks(vk)];
+                let mut buttons = eval_buttons(&classic, &ctrl, 0, mode, true, false);
+                assert_ne!(
+                    buttons & B,
+                    0,
+                    "Classic PC Ctrl (0x{vk:02X}) must emit Xbox B in cinematic/menu vehicle cameras"
+                );
+                let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.5);
+                apply_driving_overrides(&classic, &ctrl, 0, car_driver, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
+                assert_eq!(ly, 0.5, "cinematic/menu camera must not overwrite left_y with lean");
+            }
+            let shift = [ks(0xA0)];
+            assert_ne!(
+                eval_buttons(&classic, &shift, 0, mode, true, false) & LEFT_STICK,
+                0,
+                "Shift must yield back to its normal binding in cinematic/menu vehicle cameras"
+            );
+        }
     }
 
     #[test]
@@ -4313,8 +4421,8 @@ mod tests {
         assert_eq!(fly(&b, &[ks(b'Q')], 0).0, X);
         assert_eq!(fly(&b, &[ks(b'W')], 0).4, 1.0);
         // Off the pilot seat nothing changes: Num8 is D-pad Up, Q is cover.
-        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, false, false, false), UP);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, DrivingMode::Off, false, false), UP);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, DrivingMode::Off, false, false), RIGHT_SHOULDER);
     }
 
     #[test]
@@ -4370,16 +4478,16 @@ mod tests {
     #[test]
     fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, DrivingMode::Off, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, DrivingMode::Off, false, true), 0);
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&b);
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
         assert!(!keys_of(&bound, C::RightShoulder).contains(&0x06));
         // Modern PC default: the side buttons are still LB / RB.
         let d = default_bindings();
-        assert_eq!(eval_buttons(&d, &[], MB_X1, false, false, true), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X1, DrivingMode::Off, false, true), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X2, DrivingMode::Off, false, true), RIGHT_SHOULDER);
     }
 
     #[test]

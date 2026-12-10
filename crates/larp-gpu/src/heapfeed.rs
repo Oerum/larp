@@ -649,6 +649,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
+        #[cfg(feature = "diagnostics")]
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -692,6 +693,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
+        #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());

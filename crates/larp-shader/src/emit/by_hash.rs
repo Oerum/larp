@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -324,6 +324,13 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
+/// move their coordinates up by 1/512 of a texel, half the 1/256 grid read back on PC RDNA2 (the
+/// console's own is not measured), so the host reads the texel that grid rounds to at an edge
+/// (`lower`, `point_rounds`). Each entry's comment says which samples read at texel edges and
+/// what reading the texel before them breaks.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -343,13 +350,32 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
+    #[cfg(test)]
+    if let Some(l) = TEST_LOWERING.get() {
+        return l;
+    }
     lowering_of(hash(c))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`lowering`] gives every program on this thread instead ([`set_test_lowering`]).
+    static TEST_LOWERING: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes [`lowering`] give `l` for every program on this thread (None: by hash again); returns
+/// what held before.
+#[cfg(test)]
+pub(super) fn set_test_lowering(l: Option<Lowering>) -> Option<Lowering> {
+    TEST_LOWERING.replace(l)
 }
 
 fn lowering_of(h: u64) -> Lowering {
@@ -362,6 +388,7 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -380,6 +407,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            rounded_points: false,
             uint_buffer: None,
         }) };
 }
@@ -614,7 +642,16 @@ fn rules_digest_with_scoped(
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            rounded_points,
+            uint_buffer,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -633,6 +670,10 @@ fn rules_digest_with_scoped(
             f.u64(8);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        // (fed only when on, so the keys of the programs listed before it stay as they were)
+        if rounded_points {
+            f.u64(9);
         }
         any = true;
     }
@@ -756,9 +797,20 @@ mod tests {
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
     /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
     /// depend on the order.
+    /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
+    /// a program it does not name does not.
+    #[test]
+    fn rounded_point_samples_reach_the_lowering() {
+        assert!(!ROUNDED_POINT_SAMPLES.is_empty());
+        for &h in ROUNDED_POINT_SAMPLES {
+            assert!(lowering_of(h).rounded_points, "{h:016x}");
+        }
+        assert!(!lowering_of(0).rounded_points);
+    }
+
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -770,6 +822,7 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -1071,6 +1124,7 @@ mod tests {
             .chain(CHOSEN_SAMPLERS.iter().copied())
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
+            .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())

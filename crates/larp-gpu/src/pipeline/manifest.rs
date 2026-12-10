@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+const RUNTIME_ONLY: [&str; 27] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,9 +64,21 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_TEXTURE_AT_CACHE",
+    "LARP_COPY_MEMO",
+    "LARP_WAIT_SPIN_US",
+    "LARP_AUDIO_LOCK",
+    "LARP_CORES",
+    "LARP_TITLE_MEMORY",
+    "LARP_HOST_RAM_FLOOR_MB",
+    "LARP_FRAME_RATE",
+    "LARP_DLSS_PRESET",
+    "LARP_PRESENT_QUEUE",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_DSTORAGE_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,6 +485,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    hash.update(&[u8::from(larp_shader::emit::host_uses_native_f16())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -654,6 +667,12 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+        for dstorage_knob in ["LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_STAGING_MB", "LARP_DSTORAGE_CACHE_GB"] {
+            assert!(!affects_blobs(OsStr::new(dstorage_knob)), "{dstorage_knob}");
+        }
+        // LARP_HOST_FLOAT and LARP_HOST_NATIVE_F16 change DXIL emission and must remain outside RUNTIME_ONLY.
+        assert!(affects_blobs(OsStr::new("LARP_HOST_FLOAT")));
+        assert!(affects_blobs(OsStr::new("LARP_HOST_NATIVE_F16")));
     }
 
     fn name(n: u8) -> [u8; 16] {

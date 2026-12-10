@@ -270,26 +270,57 @@ pub fn start() {
     }
 }
 
+/// Complement processors for background workers (e.g., DirectStorage) when
+/// title threads are bound to a single L3 domain in [`Mode::Fast`] and the
+/// remaining processors provide at least 8 logical threads (such as CCD1 on
+/// a dual-CCD 16-core CPU). Returns `None` on single-CCD or small-complement
+/// CPUs so workers keep the process mask.
+fn background_mask(allowed: u64, bound: u64) -> Option<u64> {
+    let rest = allowed & !bound;
+    (bound != 0 && rest.count_ones() >= 8).then_some(rest)
+}
+
+#[derive(Clone, Copy)]
+struct Masks {
+    title: Option<usize>,
+    background: Option<usize>,
+}
+
+fn masks() -> Masks {
+    static MASKS: OnceLock<Masks> = OnceLock::new();
+    *MASKS.get_or_init(|| {
+        if mode() == Mode::Fast {
+            chosen()
+        } else {
+            Masks { title: None, background: None }
+        }
+    })
+}
+
 /// The processors the title's threads and the layer's frame threads are
 /// bound to (the module's text): in [`Mode::Fast`] the host's better cores
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    masks().title
 }
 
-fn chosen() -> Option<usize> {
+fn background_to() -> Option<usize> {
+    masks().background
+}
+
+fn chosen() -> Masks {
+    let none = Masks { title: None, background: None };
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
+        return none;
     }
     let Some(better) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return None;
+        return none;
     };
     // (Inside what the process was started with.)
     let wanted = better & allowed as u64;
@@ -298,16 +329,17 @@ fn chosen() -> Option<usize> {
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
-        return None;
+        return none;
     }
+    let bg = background_mask(allowed as u64, wanted);
     tracing::info!(
         bound = listed(wanted),
+        background = bg.map(listed).unwrap_or_else(|| listed(allowed as u64)),
         free = listed(allowed as u64),
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+         as each starts; DirectStorage background workers run on the complement cores when a full second domain exists"
     );
-    Some(wanted as usize)
+    Masks { title: Some(wanted as usize), background: bg.map(|m| m as usize) }
 }
 
 /// Whose a bound thread is.
@@ -351,6 +383,15 @@ pub fn title_thread() {
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+}
+
+/// Binds a background worker thread (such as DirectStorage decompression) to
+/// the complement cores when [`Mode::Fast`] isolated title threads onto a
+/// single L3 domain and another full domain (>= 8 logical threads) exists.
+pub fn background_thread() {
+    let Some(mask) = background_to() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let _ = set(current_thread(), mask);
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -646,5 +687,16 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn background_mask_isolates_complement_only_when_large_enough() {
+        // Dual 16-thread CCDs (e.g., Ryzen 9 9950X3D2): title on CCD0, background on CCD1.
+        assert_eq!(super::background_mask(0xFFFF_FFFF, 0x0000_FFFF), Some(0xFFFF_0000));
+        // Small complement (<8 logical threads) stays unbound.
+        assert_eq!(super::background_mask(0x000F_FFFF, 0x0000_FFFF), None);
+        // Single CCD or unbound title stays unbound.
+        assert_eq!(super::background_mask(0x0000_FFFF, 0x0000_FFFF), None);
+        assert_eq!(super::background_mask(0xFFFF_FFFF, 0), None);
     }
 }

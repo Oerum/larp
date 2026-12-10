@@ -1,13 +1,12 @@
-//! The title's depth of field, as its programs name it ([`PROGRAMS`]).
-//! Nothing here changes what is drawn: the list is what a switch for the
-//! effect (issue #446, `LARP_DOF`) would act on, and there is none yet.
+//! The title's depth of field, as its programs name it ([`PROGRAMS`]), and the
+//! runtime switch for the `depth_of_field` F10 / `settings.ini` option (issue
+//! #446).
 //!
 //! What the containers the title creates its pipelines with say
 //! (`pipeline::created`: the `PS_<name>_<hash>_Wrapped` each holds, and its
-//! `PSV0` bindings; build 1.0.2.1). No pass was watched running: the roles
-//! are read from the names, and what a register holds from who binds it.
-//! One effect in two forms, the same registers in both (`t75`, `t78`, `t84`,
-//! `b8` / `b9`; by the names depth, the scene's colour, the lens):
+//! `PSV0` bindings; build 1.0.2.1). One effect in two forms, the same
+//! registers in both (`t75`, `t78`, `t84`, `b8` / `b9`; by the names depth,
+//! the scene's colour, the lens):
 //! - compute: the lens ([`Role::Focus`], [`Role::Lens`]), 8x8 tiles classed
 //!   ([`Role::Classify`]) into raw buffers (`u9` to `u11`; [`Role::Args`]
 //!   resets the first two), then the prefilter, the blur and the composite
@@ -15,28 +14,49 @@
 //!   `CS_SkipPrefilterColor` and `CS_SkipComposite`, the second binding a
 //!   subset of what `CS_Composite` binds (`b8`, `b9`, `s3`, `t80`, `u7`,
 //!   `u11`);
-//! - pixel: the same passes as draws ([`Role::Downsample`] first).
+//! - pixel: the same passes as draws ([`Role::Downsample`] first), ending in
+//!   the indirect alpha-blended composite [`COMPOSITE_INDIRECT_BLEND_HASH`]
+//!   (`PS_CompositeIndirectDrawBlend_b2bfd10d`).
 //!
 //! The temporal resolve has variants for a frame with the effect
 //! ([`Role::AwareResolve`]): they are not passes of it and are never to be
 //! dropped.
 //!
-//! What is not known, and why there is no switch:
-//! - which form a frame runs (the title creates every permutation and binds
-//!   what it needs), and which of the passes a frame without blur runs;
-//! - what the composite's target holds when its dispatch is dropped. It is
-//!   an output the next pass reads: without the composite it keeps an
-//!   earlier frame's content or none. `LARP_SKIP_PIPELINES` drops exactly
-//!   so, which makes it the check and not the switch;
-//! - whether `CS_SkipComposite` run in `CS_Composite`'s place (its bindings
-//!   fit) gives the unblurred picture: `t80` is read by both and its
-//!   content at the composite is not established.
-//!
-//! The check, in game, at a place with visible blur: a diagnostics build
-//! with `LARP_RECORD=8bdf6815,0e0a8a26,fc1d3a0b,456f02b5` says which
-//! composites run and keeps what each reads and writes (`t80` among it);
-//! `LARP_SKIP_PIPELINES=8bdf68156179f2a0` (or the pixel composites) then
-//! shows what the dropped pass leaves behind.
+//! Observed in game on Series X (build 1.0.2.1, outdoor and indoor scenes with
+//! active DoF): `CS_Composite_19260497` (`8bdf68156179f2a0`) and
+//! `PS_Composite_1c84c9be` (`fc1d3a0b71275bae`) do not execute; the frame
+//! composites DoF via `PS_CompositeIndirectDrawBlend_b2bfd10d`
+//! (`456f02b52910aabc`) once per frame through `ExecuteIndirect`. Because that
+//! pass blends the blurred buffer in place over the sharp scene colour target,
+//! skipping it when [`is_off`] is true leaves the sharp scene intact with no
+//! shader edits (`Cache: NONE`) and takes effect immediately.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// `PS_CompositeIndirectDrawBlend_b2bfd10d`: the in-place indirect alpha-blend
+/// composite pass that applies depth of field over the scene colour target.
+pub const COMPOSITE_INDIRECT_BLEND_HASH: &str = "456f02b52910aabc";
+
+/// Whether depth of field is turned off (`depth_of_field = off`).
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// Turns depth of field off (`true`) or back to the title's default (`false`).
+pub fn set_off(off: bool) {
+    OFF.store(off, Ordering::Relaxed);
+}
+
+/// Whether depth of field is currently turned off.
+#[inline]
+pub fn is_off() -> bool {
+    OFF.load(Ordering::Relaxed)
+}
+
+/// Whether `hash` (16 lower-case hex digits) is the in-place indirect DoF
+/// composite blend pass skipped when depth of field is off.
+#[inline]
+pub fn is_composite_indirect_blend(hash: &str) -> bool {
+    hash == COMPOSITE_INDIRECT_BLEND_HASH
+}
 
 /// What a program of the effect does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,5 +224,31 @@ mod tests {
         assert_eq!(program("a1bf269d5b19f025"), None);
         assert_eq!(program("8BDF68156179F2A0"), None);
         assert_eq!(program(""), None);
+    }
+
+    #[test]
+    fn indirect_blend_composite_is_matched_and_never_aware_resolve() {
+        let composite = program(COMPOSITE_INDIRECT_BLEND_HASH).expect("cataloged composite");
+        assert_eq!(composite.role, Role::Composite);
+        assert_eq!(composite.stage, "pixel");
+        assert!(is_composite_indirect_blend(COMPOSITE_INDIRECT_BLEND_HASH));
+        for p in PROGRAMS {
+            let matched = is_composite_indirect_blend(p.hash);
+            assert_eq!(matched, p.hash == COMPOSITE_INDIRECT_BLEND_HASH, "{}", p.name);
+            if matched {
+                assert_ne!(p.role, Role::AwareResolve);
+            }
+        }
+    }
+
+    #[test]
+    fn depth_of_field_switch_defaults_on_and_toggles_cleanly() {
+        let prev = is_off();
+        set_off(false);
+        assert!(!is_off());
+        set_off(true);
+        assert!(is_off());
+        set_off(prev);
+        assert_eq!(is_off(), prev);
     }
 }

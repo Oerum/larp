@@ -263,6 +263,8 @@
         "setting.decoration_texture_shift.label": "Redução textura decorativa",
         "setting.deepsurface_quality.about": "Qualidade de superfícies profundas (neve, lama, areia que se deforma).",
         "setting.deepsurface_quality.label": "Qualidade superfície profunda",
+        "setting.depth_of_field.about": "O desfoque de profundidade de campo do título. Desligado ignora a composição indireta no local (build 1.0.2.1).",
+        "setting.depth_of_field.label": "Profundidade de campo",
         "setting.desired_fps.about": "Uma taxa de quadros que o jogo mantém junto ao limite; não foi encontrado nenhum código que leia esse valor.",
         "setting.desired_fps.label": "Taxa de quadros desejada",
         "setting.directional_screen_space_shadow_quality.about": "Qualidade das sombras do sol em espaço de tela.",
