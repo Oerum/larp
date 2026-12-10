@@ -9,7 +9,7 @@ impl QueueGate {
     pub(crate) fn new(host: &Host, queue: usize, timeout: Duration) -> Self {
         let fence: ID3D12Fence =
             unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-        unsafe { host.queues[queue].Wait(&fence, 1) }.unwrap();
+        host.with_queue(queue, |q| unsafe { q.Wait(&fence, 1) }).unwrap();
         let (cancel, stopped) = channel();
         let watchdog_fence = fence.clone();
         // Keep a synchronous submission from hanging the suite if it

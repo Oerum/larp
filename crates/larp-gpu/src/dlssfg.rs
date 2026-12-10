@@ -98,6 +98,7 @@ use windows::core::Interface;
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
+use crate::present_queue::PresentQueue;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
@@ -1306,12 +1307,16 @@ struct Waiting {
 }
 
 impl OnPresentQueue {
-    fn new(host: &Host) -> Option<OnPresentQueue> {
-        if crate::present_queue::fallback_forced() {
-            return None;
-        }
+    fn new(host: &Host, present_queue: Option<&PresentQueue>) -> Option<OnPresentQueue> {
+        present_queue?;
         // SAFETY: plain object creation.
-        let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let fence = (!crate::present_queue::fallback_forced())
+            .then(|| unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok())
+            .flatten();
+        let Some(fence) = fence else {
+            tracing::warn!("frame generation: no present-side fence; its lists run on the graphics queue");
+            return None;
+        };
         Some(OnPresentQueue {
             fence,
             sent: 0,
@@ -1348,7 +1353,9 @@ enum Next {
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
-    /// Where the swap chain is on the present queue (`crate::present_queue`).
+    /// The swap chain's dedicated owner, also used when FG lists fall back.
+    present_queue: Option<&'static PresentQueue>,
+    /// Lists and resources kept for that queue, including after a queue change.
     on_queue: Option<OnPresentQueue>,
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
@@ -1551,23 +1558,17 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 static WAITING: Condvar = Condvar::new();
 
 impl Presenting {
-    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
+    fn new(
+        host: &Host,
+        swap_chain: &IDXGISwapChain3,
+        present_queue: Option<&'static PresentQueue>,
+        window: ([u32; 2], DXGI_FORMAT),
+    ) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-        // Without a fence for its side on the present queue, frame
-        // generation's lists run on the graphics queue as they did before
-        // that queue, and only its presents wait across ([`Self::present`]).
-        let on_queue = crate::present_queue::get().and_then(|_| {
-            let side = OnPresentQueue::new(host);
-            if side.is_none() {
-                tracing::warn!(
-                    "frame generation: its pictures are put into the swap chain on the graphics queue, not on the present queue (no fence for it)"
-                );
-            }
-            side
-        });
         Some(Presenting {
-            on_queue,
+            present_queue,
+            on_queue: OnPresentQueue::new(host, present_queue),
             swap_chain: swap_chain.clone(),
             window,
             fence,
@@ -1587,6 +1588,26 @@ impl Presenting {
             anchor: None,
             mid: Midframe::new(),
         })
+    }
+
+    fn use_swap_chain(&mut self, host: &Host, swap_chain: &IDXGISwapChain3, present_queue: Option<&'static PresentQueue>) {
+        if self.swap_chain != *swap_chain {
+            self.swap_chain = swap_chain.clone();
+            self.present_queue = present_queue;
+            if self.on_queue.is_none() {
+                self.on_queue = OnPresentQueue::new(host, present_queue);
+            }
+        }
+    }
+
+    fn on_queue(&self) -> Option<&OnPresentQueue> {
+        self.present_queue?;
+        self.on_queue.as_ref()
+    }
+
+    fn on_queue_mut(&mut self) -> Option<&mut OnPresentQueue> {
+        self.present_queue?;
+        self.on_queue.as_mut()
     }
 
     /// With the card's time summed (`crate::cardzones::times`): every list
@@ -1657,7 +1678,7 @@ impl Presenting {
     /// `made_by` (the list that made what it reads); signals the present
     /// side's fence behind it.
     fn run_on_present_queue(&mut self, host: &Host, made_by: u64, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        let Some(present) = crate::present_queue::get() else { return false };
+        let Some(present) = self.present_queue else { return false };
         let made_on = self.fence.clone();
         let Some(side) = self.on_queue.as_mut() else { return false };
         // SAFETY: our fence.
@@ -1737,9 +1758,7 @@ impl Presenting {
         // queue: only that queue may write the buffer, so the list draws
         // into a texture of its own, copied there at the present.
         let staged = match on_queue {
-            None if self.on_queue.is_none() => {
-                crate::present_queue::get().and_then(|own| own.staging(&host.device, &buffer))
-            }
+            None if self.on_queue().is_none() => self.present_queue.and_then(|own| own.staging(&host.device, &buffer)),
             _ => None,
         };
         let back = staged.clone().unwrap_or_else(|| buffer.clone());
@@ -1787,10 +1806,10 @@ impl Presenting {
             None => {
                 // Our list on the graphics queue, the swap chain on the
                 // present queue: the list waits until what it writes is free.
-                if self.on_queue.is_none()
-                    && let Some(own) = crate::present_queue::get()
+                if self.on_queue().is_none()
+                    && let Some(own) = self.present_queue
                 {
-                    own.before_copy(host.graphics_queue());
+                    own.before_copy(host);
                 }
                 self.run(host, CARD_SHOWN, |list, _| record(list))
             }
@@ -1824,7 +1843,7 @@ impl Presenting {
     /// the generated pictures are let go and the title's own are shown now,
     /// in order.
     fn let_go(&mut self, host: &Host, before: u64) {
-        while let Some(side) = self.on_queue.as_mut()
+        while let Some(side) = self.on_queue_mut()
             && side.waiting.front().is_some_and(|w| w.frame < before)
             && let Some(w) = side.waiting.pop_front()
         {
@@ -1852,7 +1871,7 @@ impl Presenting {
         let interval = self.interval;
         // SAFETY: our fence.
         let made_to = unsafe { self.fence.GetCompletedValue() };
-        let Some(side) = self.on_queue.as_mut() else { return Next::Idle };
+        let Some(side) = self.on_queue_mut() else { return Next::Idle };
         let Some(front) = side.waiting.front() else { return Next::Idle };
         let half_step = interval / (2 * (front.of.max(1) + 1));
         let at = front.at.map(|at| side.last_sent.map_or(at, |last| at.max(last + half_step)));
@@ -1886,23 +1905,22 @@ impl Presenting {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // On the present queue: in this present's turn, until the signal
         // behind it.
-        let turn = crate::present_queue::get().map(|own| own.present());
+        let turn = self.present_queue.map(PresentQueue::present);
         // Our list ran on the graphics queue: the present waits for it,
         // behind the copy of what it drew into the buffer.
-        if self.on_queue.is_none()
+        if self.on_queue().is_none()
             && let Some(turn) = &turn
         {
             match staged {
                 Some((buffer, staging)) => {
-                    turn.copy_to_back(&host.device, host.graphics_queue(), buffer, staging);
+                    turn.copy_to_back(host, buffer, staging);
                 }
                 None => {
-                    turn.behind(host.graphics_queue());
+                    turn.behind(host);
                 }
             }
         }
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        crate::host::presented(host.present_swap_chain(&self.swap_chain, self.present_queue));
         if let Some(turn) = turn {
             turn.presented();
         }
@@ -1913,7 +1931,7 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         MIDFRAME_TARGET.store(0, Release);
-        if self.on_queue.is_some() {
+        if self.on_queue().is_some() {
             self.let_go(host, u64::MAX);
             return;
         }
@@ -1955,8 +1973,8 @@ impl Presenting {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         // On the present queue, the set of the title's last frame.
-        let set = self.on_queue.as_ref().map(OnPresentQueue::set);
-        let current = match (set, &self.on_queue) {
+        let set = self.on_queue().map(OnPresentQueue::set);
+        let current = match (set, self.on_queue()) {
             (Some(set), Some(side)) => side.sets[set].as_ref(),
             _ => self.pictures.as_ref(),
         };
@@ -2560,6 +2578,7 @@ fn switch(
     presenting: &mut Option<Presenting>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
+    present_queue: Option<&'static PresentQueue>,
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
 ) -> u32 {
@@ -2590,7 +2609,7 @@ fn switch(
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
-            let Some(made) = Presenting::new(host, swap_chain, window) else {
+            let Some(made) = Presenting::new(host, swap_chain, present_queue, window) else {
                 give_up(generator, format_args!("no fence"), || None);
                 return 0;
             };
@@ -2621,6 +2640,7 @@ fn switch(
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
+    present_queue: Option<&'static PresentQueue>,
     shown: &crate::resource::HostTexture,
     over: &[Over],
     size: [u32; 2],
@@ -2641,21 +2661,19 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
+    let each = switch(&mut presenting, host, swap_chain, present_queue, (window, format), target);
     if each == 0 {
         return false;
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
-    if p.swap_chain != *swap_chain {
-        p.swap_chain = swap_chain.clone();
-    }
+    p.use_swap_chain(host, swap_chain, present_queue);
     // (A frame that steps aside below records no list of ours.)
     p.land();
     // What still waits is shown in the window as it was when it was made.
     // On the present queue the last frame's pictures go on waiting (their
     // set is not the one this frame is generated into); older ones go.
-    match p.on_queue.as_ref().map(|side| side.frame) {
+    match p.on_queue().map(|side| side.frame) {
         Some(last) => p.let_go(host, last),
         None => p.catch_up(host),
     }
@@ -2731,7 +2749,7 @@ pub(crate) fn present(
     }
     // On the present queue: this frame's set, written on the graphics queue
     // only once the last list of ours that read it has run.
-    let set = p.on_queue.as_mut().map(|side| {
+    let set = p.on_queue_mut().map(|side| {
         side.frame += 1;
         let set = side.set();
         if side.read[set] != 0 {
@@ -3093,7 +3111,7 @@ fn pacer() {
         }
         // On the present queue ([`Presenting::next_on_queue`]).
         if let Some(p) = presenting.as_mut()
-            && p.on_queue.is_some()
+            && p.on_queue().is_some()
         {
             match p.next_on_queue(host, Instant::now()) {
                 Next::Again => {}
@@ -3118,7 +3136,7 @@ fn pacer() {
                     let made = unsafe { fence.GetCompletedValue() } >= value;
                     let seen = Instant::now();
                     if made
-                        && let Some(side) = presenting.as_mut().and_then(|p| p.on_queue.as_mut())
+                        && let Some(side) = presenting.as_mut().and_then(Presenting::on_queue_mut)
                         && side.made.is_none_or(|(f, _)| f != frame)
                     {
                         side.made = Some((frame, seen));
