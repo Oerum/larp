@@ -112,4 +112,17 @@ mod tests {
         assert!(lib.imports.is_empty());
         assert_eq!(lib.other_members, 1);
     }
+
+    #[test]
+    fn odd_sized_member_padding_keeps_the_next_header_aligned() {
+        let mut data = b"!<arch>\n".to_vec();
+        data.extend_from_slice(&member_header(3));
+        data.extend_from_slice(b"abc\n");
+        data.extend_from_slice(&member_header(4));
+        data.extend_from_slice(b"junk");
+
+        let lib = ImportLibrary::parse(&data).expect("odd-sized member has one padding byte");
+        assert!(lib.imports.is_empty());
+        assert_eq!(lib.other_members, 2, "both archive members are visited");
+    }
 }
