@@ -62,6 +62,17 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
+/// The fewest counts one raw mouse packet moves for the mouse to count as
+/// used (`super::last_input`): a nudged desk does not switch the prompts.
+#[cfg(any(windows, test))]
+const DELIBERATE_MOTION_COUNTS: i32 = 4;
+
+/// Whether one raw packet of `dx`, `dy` counts as the player using the mouse.
+#[cfg(any(windows, test))]
+fn deliberate_motion(dx: i32, dy: i32) -> bool {
+    dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
+}
+
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
@@ -2663,6 +2674,19 @@ pub fn handle_window_message(
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
     }
 
+    if !menu_open
+        && matches!(
+            message,
+            wm::WM_LBUTTONDOWN
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_MOUSEWHEEL
+        )
+    {
+        super::note_input(super::LastInput::KeyboardMouse);
+    }
+
     match message {
         wm::WM_SIZE | wm::WM_MOVE => {
             if owns_capture(target) {
@@ -2880,6 +2904,9 @@ pub fn handle_window_message(
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
+                }
+                if deliberate_motion(dx, dy) {
+                    super::note_input(super::LastInput::KeyboardMouse);
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
@@ -3850,6 +3877,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_deliberate_mouse_movement_counts_as_using_the_mouse() {
+        assert!(!deliberate_motion(0, 0));
+        assert!(!deliberate_motion(1, -2));
+        assert!(deliberate_motion(-4, 0));
+        assert!(deliberate_motion(2, 2));
+        assert!(deliberate_motion(i32::MIN, i32::MIN));
+    }
+
+    #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
         let _guard = MOUSE_TEST_LOCK
             .lock()
@@ -4032,6 +4068,17 @@ mod tests {
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
         assert_eq!(vk_name(0x06), "Mouse5");
+    }
+
+    #[test]
+    fn example_controls_ini_leaves_the_variables_their_options() {
+        // A line in controls.ini wins over its variable (`store`), and the
+        // Keyboard + Mouse launchers set LARP_KEYBOARD_DRIVING=1 and
+        // LARP_VEHICLE_AUTO_CENTER=0: a copy of the example must not undo them.
+        let example = parse_ini_text(include_str!("../../../../../docs/controls.example.ini"));
+        for key in ["sensitivity", "mouse_sensitivity", "invert_y", "wheel_invert", "vehicle_auto_center", "keyboard_driving"] {
+            assert_eq!(example.get(key), None, "{key}");
+        }
     }
 
     #[test]

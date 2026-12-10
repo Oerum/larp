@@ -24,15 +24,13 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 3. How do I go Fullscreen?
-- Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen.
-- Or, in LarpCity's `larp.exe`, add `$env:LARP_DISPLAY_MODE = 'borderless'` inside `Larp\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
+Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way every time, add `$env:LARP_DISPLAY_MODE = 'borderless'` to `Larp\bin\launch.ps1`.
 
 ---
 
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
-Two possibilities:
-1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Larp\` folder.
-2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://github.com/larpcity/larp/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Larp\` folder.
+- **Windows may be hiding the file extensions.** Look for `configure`, `series-s` and `series-x` in your `Larp\` folder.
+- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcity/larp/releases), not "Source code (zip)". The `...-UPDATE.zip` is only for updating an existing `Larp\` folder. See [which release to download](releases.md).
 
 ---
 
@@ -64,8 +62,10 @@ Two possibilities:
 ---
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
-- **Automatic (default, `LARP_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse. Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `LARP_MOUSE_CAMERA=stick` to restore emulated right-stick).
-- **Force Gamepad-only or KBM-only:** Pick **Input mode** (`Auto` / `Keyboard & Mouse` / `Gamepad`) under **`F10` → Controls → Controller** (takes effect on next start), or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F10`.
+Both work at the same time by default: press a controller button or move the mouse.
+
+- **To use only one:** set **Input mode** under `F10` → Controls → Controller and restart the game, or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\bin\launch.ps1`. The button icons can be changed beside it in `F10`.
+- **Mouse camera:** the mouse moves the camera directly. Set `LARP_MOUSE_CAMERA=stick` to emulate the right stick instead.
 
 ---
 
@@ -76,14 +76,16 @@ Two possibilities:
 ---
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
-- The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
-- The [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
-- Every single line added in LarpCity (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
+LarpCity started from the `src.zip` that CNF published in its Fluxer announcements (commit `1c2a608`, `GPL-3.0-or-later`). The [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch holds that source unmodified, and every change since is in the commit history of `main`.
+
+If you'd rather not run a prebuilt `.exe`, [build it from source](../README.md#building-from-source).
 
 ---
 
 ### 10. Can I disable lens flares or the vignette effect?
-There is currently no confirmed setting that disables the title's vignette or lens-flare effects. The settings menu exposes an **Untested** option named **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`); its description says it divides the flare resolution by a power of two. This is a resolution control, not an on/off switch, and the project marks it untested, so it is not a verified fix for HDR or frame-generation artifacts. If you experiment with it, change only this value at a time and restore the original value if the image gets worse. For a useful bug report, include the Larp build, GPU/driver, HDR state, frame-generation mode, and a comparison with HDR or frame generation disabled.
+No setting is confirmed to turn either off. The **Untested** option **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, `0`–`4`) only lowers the resolution of lens flares, and it is not a verified fix for HDR or frame-generation artifacts.
+
+To report such an artifact, include your Larp build, GPU and driver, HDR state and frame-generation mode, and say whether it goes away with HDR or frame generation off.
 
 ---
 

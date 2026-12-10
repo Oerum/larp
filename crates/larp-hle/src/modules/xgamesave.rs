@@ -432,7 +432,7 @@ impl Provider {
 fn remaining(root: &Path) -> u64 {
     QUOTA
         .saturating_sub(used_bytes(root))
-        .min(storage::disk_free(root))
+        .min(storage::disk_free(root).unwrap_or(0))
 }
 
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
@@ -503,7 +503,7 @@ impl Update {
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root);
+        let free = storage::disk_free(root).unwrap_or(0);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
             return hr;
         }

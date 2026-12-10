@@ -12,6 +12,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
 | **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
+| **`-1073741515`** | `0xC0000135` | Windows could not find a DLL that `larp.exe` needs to start | Install the [Microsoft Visual C++ 2015-2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe), then start Larp again. Restart Windows only if the installer asks. Don't download single DLL files from other sites. If it still happens, start `series-s.cmd` or `series-x.cmd` from a complete FULL package instead of a third-party launcher, and say in your report whether that works. |
 | **`78`** | `0x4E` | larp's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LARP_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
@@ -32,6 +33,11 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   2. `set LARP_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set LARP_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
+- **Intel Arc B570/B580 (`0x887A0006`):** Reports in [#2246](https://github.com/larpcity/larp/issues/2246) distinguish two failure paths.
+  With RT off, DRED reports page faults during indirect mesh, copy, or compute work, including faults inside freed placed-buffer memory. With RT on, a separate failure can stop in an inline RayQuery compute dispatch.
+  A separate Intel Xe2 shader-correctness change is proposed in [#4533](https://github.com/larpcity/larp/pull/4533): a TGSM-only LDS fence, safer constant-selector permutation lowering, and an Intel-specific shader-cache key. It does not claim to fix the RT-off placed-buffer lifetime fault described here.
+  A community B580 v4.1 build reduced the frequency of failures, but its B570 bisect reproduced page faults within roughly 1.5–3 minutes when individual command-memory, list-cut, per-list-allocation, or mesh-rest guards were disabled; a run with the guards enabled still faulted. These are mitigations, not a confirmed root fix, and those switches are specific to that community build.
+  Set `LARP_D3D12_DRED=1`, test RT on and off separately, and attach `zip-logs` with the GPU, driver, build, and RT state. Intel's DRED runtime may return `PageFaultVA` without its top 16 bits; current LARP logs show the raw address and its sign-extended `(read as ...)` form.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
@@ -139,6 +145,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory is exhausted while entering the world, try `LARP_WINE_NO_SPARSE=0` for one run (export it in the shell before starting `linux/run.sh`). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use ([#897](https://github.com/larpcity/larp/issues/897)). Treat this as a per-system workaround, not a new default: `LARP_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
   - **AMD RDNA 2 / RADV warm-cache corruption (`#732`):** set `LARP_PIPELINE_BLOBS=0` in `linux.env` (skips disk blob deserialization while keeping `created-pipelines.bin` and Mesa's cache).
   - **AMD RADV copy queue (opt-in, `#498`):** set `LARP_RADV_TRANSFER_QUEUE=1` (or `RADV_EXPERIMENTAL=transfer_queue`) on Mesa RADV — reported ~2x frame-time improvement on RX 7900 XTX.
+  - **AMD RDNA 4 (RX 9060 / 9070) on RADV, device removed after a few minutes of play with ray tracing on (`#1761`):** `journalctl -k` shows an `amdgpu` GPUVM read fault from the `TCP` client (often at address `0x0`) and/or `ring gfx_0.0.0 timeout`, then larp reports `0x887A0005`. On Mesa 26.2.x, export `RADV_DEBUG=bvh4` before starting `linux/run.sh`: RADV then builds ray-tracing acceleration structures in the RDNA 3 BVH4 layout instead of the RDNA 4 BVH8 one. On five RX 9070 XT systems this ran from 15 minutes to almost 2 hours per session without a fault (over 3 hours in total on one of them), against a fault within 3 to 30 minutes without it, at about the same frame rate. Mesa 26.3 has RDNA 4 BVH fixes that 26.2.x lacks: on one RX 9070 XT, Mesa 26.3.1 ran an hour without a fault and without the variable. Treat `bvh4` as a per-system workaround, not a default.
   - `Unable to read VR Path Registry ... openvrpaths.vrpath` (`#472`) is harmless on non-VR setups — do not install SteamVR; inspect earlier `play.log` lines for the actual error.
 - **AMD Radeon `0x887A0006` / `0x887A0005` (`-2005270523`) at World Entry:**
   - Use the **`v1.1.8-amd` (or newer `-amd` pre-release)** build, which adds **`LARP_NO_LIVE_QUADS`** (`#353`/`#430` live-quads kill-form fix) and raw null UAV views (`#761`/`#762`). If it still occurs, run once with `LARP_D3D12_DRED=1` and attach `zip-logs`.
@@ -150,6 +157,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - The log (`logs\play.log`) now tells you exactly: search `controls.ini` — either `loaded custom controls.ini path=... entries=N` or `no controls.ini found (default keybinds in use)` listing every path searched. Put `controls.ini` next to `options.ini` (the `Larp\` folder root), or set `LARP_CONTROLS_INI` to its full path. In-game, **F10 → Controls** (v1.1.3+) edits and saves it live.
 - **Pipelines Compile Again on Every Launch (Same Version):**
   - Check the release's **Shader/pipeline cache** label first (NONE updates never recompile). If it still recompiles: (1) you are launching from a different folder than last time — `cache\` lives in the `Larp\` folder, so don't alternate between two extracts; (2) something deletes `cache\` (antivirus cleanup, extracting updates over the folder with "delete extra files"); (3) you updated across a FULL-cache release. Copy `cache\` + `data\` + `game-dir.txt` when moving folders.
+- **Windows warns about low commit headroom during play**
+  - If `play.log` says `Windows commit headroom fell below 4 GiB`, Larp has stopped retaining additional drawn pipelines and quad mask variants because Windows is close to its system-wide commit limit. In Task Manager, open **Performance → Memory** and compare the two **Committed** numbers (in use / limit). Under **Details**, right-click a column heading, choose **Select columns → Commit size**, then sort that column largest first. Compare readings over time to see which process is growing.
+  - After a crash, check **Event Viewer → Windows Logs → System** around the warning. Convert timestamps ending in `Z` in `play.log` from UTC to Event Viewer's local time. If Windows recorded **Resource-Exhaustion-Detector** event **2004**, its message names the largest consumers at that moment. On an [RTX 3060 12 GB system](https://github.com/larpcity/larp/issues/2446#issuecomment-7534803812), a peripheral utility had committed 29.9 GB and Larp 22.8 GB. Check for a growing background process before changing the page file.
 - **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
   - The start skips pipelines whose compiled file is already on disk using `warm-manifest-v1.bin` in `cache\pipelines\blobs-...\` (or under `LARP_PIPELINE_CACHE_DIR`). It is rebuilt by itself for a new larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...), and an entry whose file is missing is compiled as usual. If you still suspect it, close larp and delete just `warm-manifest-v1.bin` (the next start translates every listed pipeline once and writes it again), or run once with `LARP_WARM_MANIFEST=verify` and look for `pipeline warm manifest: an entry names another blob` in `play.log`. `LARP_WARM_MANIFEST=0` turns it off. Do not delete the rest of `cache\` for this.
 - **Stuck in First-Person View After an Update:**
@@ -174,5 +184,34 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
-   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
+   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+
+The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
+
+**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+
+### What the first lines of `play.log` say
+
+Each run starts its log with which larp it is and what it runs on, so a report can be read without asking:
+
+```
+larp           build v1.3.0-amd (AMD build), commit 0123456789ab
+exe            larp.exe 41234432 bytes, SHA-256 <64 hex digits>
+os             Windows 10.0 build 26100
+cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors
+memory         32768 MB of RAM; commit limit 40960 MB (RAM and page file)
+launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<path> ...
+```
+
+- `larp`: the release the program was built as. If it is not the version you meant to install, an older copy is being started.
+- `exe`: compare the SHA-256 with the release's file to rule out a damaged or modified `larp.exe`.
+- `os`: under Wine or Proton it names Wine's version and the host's kernel.
+- `launch`: the options of `larp run` and every `LARP_*` variable set. A variable whose value is a path is listed by name only.
+- `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
+
+No computer name, account name or serial number is written.
+
+### "does not translate" lines
+
+`shader: 29 of the title's 29 compute programs without a DXIL part did not translate ... (known, harmless, see #81)` is expected on every run that translates shaders and is not a crash cause. A `WARN ... shader: does not translate` line with a `hash=` is a different program: include it in a report.

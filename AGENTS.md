@@ -21,6 +21,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
 
 ## 3. Opening Pull Requests ("Should This Land?" Gate)
+- **Check the PR catalog first:** Find your area and its overlap groups in the PR catalog, **[#4765](https://github.com/larpcity/larp/issues/4765)** (*Backlog: open PRs grouped by area*) and part 2, **[#4766](https://github.com/larpcity/larp/issues/4766)**. If a similar PR exists, review or build on it, or explain in your PR description why yours is needed.
 - **Check `#2704` and existing PRs first:** Check **[#2704](https://github.com/larpcity/larp/issues/2704)** (*Backlog: review the rebased PRs, then rebase the stale ones*) and search open PRs (`gh pr list -R larpcity/larp --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
 - **Map to one Project Goal (`goal:*` label):** Every PR should clearly serve one of the 8 active goals:
   1. `goal:shader-compile-speed` — Faster cold shader translation & pipeline compilation (bit-exact DXIL, zero visual regression)
@@ -41,6 +42,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Before / After evidence required for `perf`, `shader`, and `gpu` PRs:** Include measured numbers (`larp translate --jobs 8 <path>` wall time — pass the same input path for both measurements, or use the same `LARP_GAME_DIR` when omitting the path — DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta). For `larp-shader/`, confirm both **wave32 (NVIDIA)** and **wave64 (AMD)** impact. For `larp-gpu/` / RT, check D3D12/Vulkan spec validity (Debug Layer / validation / DRED).
 - **Regression test required (code/bugfix PRs):** Add a unit test covering the fixed edge case or invariant (not required for pure `docs/`, `locales/*.json`, or `linux/*.sh` PRs).
 - **Honest verification:** Only check build/test/hardware boxes you actually ran.
+- **Rust formatting:** Do not run `cargo fmt --all` blindly as a routine check in this workspace. A blanket formatting pass can rewrite many unrelated files. Use the repository toolchain, inspect `git diff --stat` and `git status --short` immediately after formatting, and restore unrelated churn. Keep workspace-wide formatting out of focused functional PRs unless it is explicitly requested.
 
 ## 4. Reviewing Pull Requests (Humans & Review Agents)
 - **Step 1 — "Should This Land?" Gate (BEFORE line-by-line code review):**

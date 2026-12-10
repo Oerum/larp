@@ -378,6 +378,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     // SAFETY: the answer buffer holds `count` entries.
     let failed = crate::vmcalls::timed(
         || unsafe {
+            crate::record_stats::watch();
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
                 (first * PAGE) as *const _,
@@ -475,6 +476,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     // SAFETY: the answer buffer holds `count` entries.
     let failed = view || crate::vmcalls::timed(
         || unsafe {
+            crate::record_stats::watch();
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
                 (first * PAGE) as *const _,
