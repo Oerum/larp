@@ -53,15 +53,37 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
+    if ib == 0 || ib > usize::MAX as u64 - 12 {
+        return 0;
+    }
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    if ib == 0 || ib > usize::MAX as u64 - 12 {
         return 0;
+    }
+    let (d0, d1) = if cfg!(feature = "diagnostics") || crate::regions::touches_owned(ib as usize, 8) {
+        // Keep both logical reads and their attribution, even if the first fails.
+        let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+            return 0;
+        };
+        (d0, d1)
+    } else {
+        // The third dword is not used. Block records still begin at byte 12.
+        let mut bytes = [0; 8];
+        if !crate::host::read_title(ib as *const u8, &mut bytes) {
+            return 0;
+        }
+        let (d0, d1) = bytes.split_at(4);
+        (u32::from_le_bytes(d0.try_into().unwrap()), u32::from_le_bytes(d1.try_into().unwrap()))
     };
     let blocks = u64::from(d0 & 0x1FFFF);
     let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    let records_at = (ib + 12) as usize;
+    if records.is_empty()
+        || (records_at.checked_add(records.len()).is_some()
+            && crate::host::read_into(records_at as *const u8, &mut records))
+    {
         packed_indices_len(d0, d1, &records)
     } else {
         // The records could not be read: the furthest placement falls back
@@ -333,7 +355,7 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::packed_indices_len;
+    use super::{packed_indices, packed_indices_len};
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {
@@ -341,6 +363,41 @@ mod tests {
         r[0..4].copy_from_slice(&x.to_le_bytes());
         r[4..8].copy_from_slice(&y.to_le_bytes());
         r
+    }
+
+    #[test]
+    fn packed_indices_reads_unaligned_header_and_records_at_byte_twelve() {
+        #[repr(align(8))]
+        struct Buffer([u8; 29]);
+
+        let mut buffer = Buffer([0; 29]);
+        let bytes = &mut buffer.0[1..];
+        bytes[..4].copy_from_slice(&0xFFC0_0001u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0x105u32.to_le_bytes());
+        bytes[8..12].fill(0xFF);
+        bytes[12..].copy_from_slice(&record(0, 0x1234));
+        assert_eq!(packed_indices(bytes.as_ptr() as u64), 12 + 16 + 4 * 0x105 + 2 * 0x1234 + 256 + 4);
+    }
+
+    #[test]
+    fn packed_indices_rejects_bad_addresses_and_counts_later_taken_field_after_failure() {
+        assert_eq!(packed_indices(0), 0);
+        assert_eq!(packed_indices(u64::MAX - 7), 0);
+
+        let counts = || {
+            crate::regions::stale_readers()
+                .into_iter()
+                .filter(|(reader, _, _)| reader.starts_with(concat!(file!(), ":")))
+                .fold((0, 0), |(reads, bytes), (_, n, len)| (reads + n, bytes + len))
+        };
+        // The source is below Windows' minimum address. Only the second dword meets Taken.
+        let at = 0x200;
+        let before = counts();
+        assert!(crate::regions::take(at + 7, 1));
+        let result = packed_indices(at as u64);
+        assert!(crate::regions::untake(at + 7));
+        assert_eq!(result, 0);
+        assert_eq!(counts(), (before.0 + 1, before.1 + 4));
     }
 
     /// A packed index buffer the old 4096-record cap handled correctly: every
