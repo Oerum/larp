@@ -991,7 +991,7 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
+                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
                                 rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
                                 uint rq1_passes = 0u;
                                 while (rq1.Proceed())
@@ -2218,7 +2218,7 @@ void comp_main()
                                     if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
                                         RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                        RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
+                                        RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
                                         rq2.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
                                         while (rq2.Proceed())
                                         {
@@ -2669,7 +2669,7 @@ void comp_main()
                                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
+                                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
                                                 rq3.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
                                                 while (rq3.Proceed())
                                                 {
@@ -3797,7 +3797,7 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq4;
+                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq4;
                                 rq4.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
                                 uint rq4_passes = 0u;
                                 while (rq4.Proceed())
@@ -4091,7 +4091,7 @@ void comp_main()
                                 if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                 {
                                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq5;
+                                    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq5;
                                     rq5.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
                                     uint rq5_passes = 0u;
                                     while (rq5.Proceed())

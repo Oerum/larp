@@ -256,6 +256,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
+        // The title's cap takes 0 as its own "no limit" (1,000 frames a
+        // second, a 1 ms frame time) and the frame clock reads the same
+        // variable (`larp_core::pacing`). Every other field keeps 1..=1000.
+        Target::Field { .. } if s.key == "frame_rate" => {
+            larp_core::pacing::parse_rate(text.trim()).map(|rate| f64::from(rate.title()))
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -308,7 +314,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::DepthOfField => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -356,6 +362,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::DepthOfField => larp_gpu::dof::set_off(value == Some(0.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -409,7 +416,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language | Target::FirstPerson | Target::DepthOfField | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -982,6 +989,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DepthOfField
             | Target::Language => None,
         }
     }
@@ -1028,6 +1036,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DepthOfField
             | Target::Language => {}
         }
     }
@@ -1366,5 +1375,21 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn depth_of_field_has_no_env_and_updates_gpu_switch_live() {
+        let def = SETTINGS.iter().find(|s| s.key == "depth_of_field").unwrap();
+        assert_eq!(def.env, None);
+        assert!(env(def).is_none());
+
+        let prev = larp_gpu::dof::is_off();
+        super::ours(Target::DepthOfField, Some(0.0));
+        assert!(larp_gpu::dof::is_off());
+        super::ours(Target::DepthOfField, Some(1.0));
+        assert!(!larp_gpu::dof::is_off());
+        super::ours(Target::DepthOfField, None);
+        assert!(!larp_gpu::dof::is_off());
+        larp_gpu::dof::set_off(prev);
     }
 }

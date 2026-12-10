@@ -253,9 +253,21 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
-/// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// The baseline ceiling of copies in the card's memory (their "before" twins not
+/// counted: a copy shaders write takes its size twice). Scaled upward on >16 GiB
+/// GPUs via [`card_copy_limit`].
 const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST_HIGH_VRAM: u64 = 4096 << 20;
+
+/// Ceiling on card-resident buffer copies scaled to VRAM budget: keeps
+/// [`CARD_MOST`] (1 GiB) on <=16 GiB cards and scales up to 4 GiB on 24-32 GiB
+/// cards, while still bounded by `cardmem::may_place`.
+fn card_copy_limit(budget: Option<u64>) -> u64 {
+    match budget {
+        Some(b) if b > (16 << 30) => (b / 8).clamp(CARD_MOST, CARD_MOST_HIGH_VRAM),
+        _ => CARD_MOST,
+    }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -293,7 +305,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let least = CARD_LEAST;
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -308,10 +320,11 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
+    // (`crate::cardmem::may_place`), and [`card_copy_limit`] at most.
     if !crate::cardmem::may_place(size) {
         return None;
     }
+    let most = card_copy_limit(crate::cardmem::figures().map(|f| f.budget));
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -343,9 +356,19 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// buffers"; counted on the memory line if one does: it works, slowly),
 /// and diagnostics.
 ///
-/// A window is mapped while the bytes are under this number and the card
-/// has room by the layer's budget, as for title buffers (`card_for`).
+/// A window is mapped while the bytes are under [`window_mapped_limit`]
+/// (4,096 MiB baseline on <=16 GiB cards, scaling up to 10 GiB on 24-32 GiB
+/// GPUs so live windows stay in ReBAR VRAM) and the card has room by the
+/// layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+const WINDOW_MAPPED_MOST_HIGH_VRAM: u64 = 10240 << 20;
+
+fn window_mapped_limit(budget: Option<u64>) -> u64 {
+    match budget {
+        Some(b) if b > (16 << 30) => (b / 3).clamp(WINDOW_MAPPED_MOST, WINDOW_MAPPED_MOST_HIGH_VRAM),
+        _ => WINDOW_MAPPED_MOST,
+    }
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -409,7 +432,8 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let most = window_mapped_limit(crate::cardmem::figures().map(|f| f.budget));
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1403,10 +1427,75 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn changed_runs_avx512(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{__m512i, _mm512_cmpeq_epi8_mask, _mm512_loadu_si512};
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Skip equal bytes 64 at a time using AVX-512BW unaligned loads.
+        while i + 64 <= n {
+            // SAFETY: i + 64 <= n <= now.len(), was.len(), and _mm512_loadu_si512
+            // permits arbitrary byte alignment.
+            let eq = unsafe {
+                let a = _mm512_loadu_si512(now_ptr.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(was_ptr.add(i) as *const __m512i);
+                _mm512_cmpeq_epi8_mask(a, b)
+            };
+            if eq == u64::MAX {
+                i += 64;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // Skip differing bytes 64 at a time using AVX-512BW unaligned loads.
+        while i + 64 <= n {
+            // SAFETY: i + 64 <= n <= now.len(), was.len().
+            let eq = unsafe {
+                let a = _mm512_loadu_si512(now_ptr.add(i) as *const __m512i);
+                let b = _mm512_loadu_si512(was_ptr.add(i) as *const __m512i);
+                _mm512_cmpeq_epi8_mask(a, b)
+            };
+            if eq == 0 {
+                i += 64;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     {
-        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        let n = now.len().min(was.len());
+        if n >= 64 && std::arch::is_x86_feature_detected!("avx512bw") {
+            // SAFETY: runtime AVX-512BW feature check succeeded above.
+            return unsafe { changed_runs_avx512(now, was) };
+        }
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime AVX2 feature check succeeded above.
             return unsafe { changed_runs_avx2(now, was) };
         }
@@ -5267,5 +5356,100 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod high_vram_and_simd_tests {
+    use super::{
+        CARD_MOST, WINDOW_MAPPED_MOST, card_copy_limit, changed_runs, changed_runs_scalar,
+        window_mapped_limit,
+    };
+
+    #[test]
+    fn card_and_window_limits_preserve_baseline_and_scale_on_high_vram() {
+        assert_eq!(card_copy_limit(None), CARD_MOST);
+        assert_eq!(card_copy_limit(Some(8 << 30)), CARD_MOST);
+        assert_eq!(card_copy_limit(Some(16 << 30)), CARD_MOST);
+        assert_eq!(card_copy_limit(Some(24 << 30)), 3 << 30);
+        assert_eq!(card_copy_limit(Some(32 << 30)), 4 << 30);
+        assert_eq!(card_copy_limit(Some(64 << 30)), 4 << 30);
+
+        assert_eq!(window_mapped_limit(None), WINDOW_MAPPED_MOST);
+        assert_eq!(window_mapped_limit(Some(8 << 30)), WINDOW_MAPPED_MOST);
+        assert_eq!(window_mapped_limit(Some(16 << 30)), WINDOW_MAPPED_MOST);
+        assert_eq!(window_mapped_limit(Some(24 << 30)), 8 << 30);
+        assert_eq!(window_mapped_limit(Some(32 << 30)), 10240 << 20);
+        assert_eq!(window_mapped_limit(Some(64 << 30)), 10240 << 20);
+    }
+
+    #[test]
+    fn changed_runs_simd_matches_scalar_across_lengths_and_patterns() {
+        let lengths = [0, 1, 7, 15, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 1029];
+        for &len in &lengths {
+            let a = vec![0x5Au8; len];
+            let mut b = a.clone();
+            assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+
+            // All differing.
+            let c = vec![0xA5u8; len];
+            assert_eq!(changed_runs(&a, &c), changed_runs_scalar(&a, &c));
+
+            // Sparse + boundary + multi-chunk runs.
+            for idx in [0, 1, 31, 32, 63, 64, 65, 127, 128, 200, 201, 202, len.saturating_sub(1)] {
+                if idx < len {
+                    b[idx] ^= 0xFF;
+                }
+            }
+            if len > 180 {
+                for x in &mut b[90..170] {
+                    *x ^= 0x33;
+                }
+            }
+            assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b), "len={len}");
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn changed_runs_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const LEN: usize = 4 << 20; // 4 MiB shadow window
+        let a = vec![0x42u8; LEN];
+        let mut b = a.clone();
+        // Realistic sparse writes: 16 dirty spans of 256 bytes each.
+        for k in 0..16 {
+            let off = k * (LEN / 16) + 137;
+            for x in &mut b[off..off + 256] {
+                *x ^= 1;
+            }
+        }
+        let iters = 200u32;
+        let run = |name: &str, f: fn(&[u8], &[u8]) -> Vec<(usize, usize)>| {
+            // Warmup
+            for _ in 0..10 {
+                black_box(f(black_box(&a), black_box(&b)));
+            }
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                black_box(f(black_box(&a), black_box(&b)));
+            }
+            let dt = t0.elapsed();
+            let us = dt.as_secs_f64() * 1e6 / f64::from(iters);
+            let gbps = (LEN as f64 * 2.0) / (us * 1e3);
+            println!("{name:12}: {us:7.1} us/pass ({gbps:5.1} GB/s effective)");
+        };
+        run("scalar", changed_runs_scalar);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                run("avx2", |x, y| unsafe { super::changed_runs_avx2(x, y) });
+            }
+            if std::arch::is_x86_feature_detected!("avx512bw") {
+                run("avx512bw", |x, y| unsafe { super::changed_runs_avx512(x, y) });
+            }
+        }
     }
 }

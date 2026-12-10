@@ -174,19 +174,19 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+static POOLS: [Mutex<Pool>; 4] = [
+    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
+    Mutex::new(Pool { heaps: Vec::new(), refused: false }),
+];
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
+    POOLS[kind].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -205,8 +205,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind as usize);
         let fullest = pool
             .heaps
             .iter()
@@ -247,8 +246,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
+        let mut pool = pool(kind as usize);
         if !pool.refused {
             pool.refused = true;
             tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
@@ -267,8 +265,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
     };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
+    let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -293,8 +290,7 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     let released = {
-        let mut pools = pools();
-        let pool = &mut pools[kind];
+        let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
@@ -500,7 +496,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
+    let heaps = (0..POOLS.len()).map(|kind| pool(kind).heaps.iter().flatten().count() as u64).sum();
     [
         COUNT[0].load(Ordering::Relaxed),
         COUNT[1].load(Ordering::Relaxed),

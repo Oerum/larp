@@ -267,6 +267,8 @@
         "setting.decoration_texture_shift.label": "装饰纹理降级",
         "setting.deepsurface_quality.about": "深层地表（雪地、泥泞、沙地变形）的品质。",
         "setting.deepsurface_quality.label": "深层地表品质",
+        "setting.depth_of_field.about": "游戏的景深模糊效果。关闭后将跳过原地间接合成混合通道（版本 1.0.2.1）。",
+        "setting.depth_of_field.label": "景深",
         "setting.desired_fps.about": "游戏在上限之外保留的目标帧率，未发现读取方。",
         "setting.desired_fps.label": "期望帧率",
         "setting.directional_screen_space_shadow_quality.about": "太阳屏幕空间阴影的品质。",

@@ -258,4 +258,11 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint and glass, #2935). Both run in their stripped forms on a host of
+    // 32-lane waves ([`STRIPPED_GONE`]: 54 and 20 skips left out), leaving 4x4 square blocks
+    // in glossy reflections on 32-lane NVIDIA hosts. Running them WaveWide keeps every skip
+    // and exchanges between the two host waves.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

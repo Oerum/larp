@@ -1418,11 +1418,11 @@ fn once_failed(what: &str, result: u32) {
 /// ratio.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
-        r if r >= 0.98 => 5,  // DLAA
-        r if r >= 0.65 => 2,  // MaxQuality (0.667)
-        r if r >= 0.57 => 1,  // Balanced (0.58)
-        r if r >= 0.49 => 0,  // MaxPerf (0.5)
-        _ => 3,               // UltraPerformance (0.333)
+        r if r >= 0.98 => 5, // DLAA
+        r if r >= 0.65 => 2, // MaxQuality (0.667 Quality & 0.77 Ultra Quality — NGX 4 returns 0xbad00010)
+        r if r >= 0.57 => 1, // Balanced (0.58)
+        r if r >= 0.49 => 0, // MaxPerf (0.5)
+        _ => 3,              // UltraPerformance (0.333)
     }
 }
 
@@ -1884,6 +1884,20 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn perf_quality_maps_every_scale_including_ultra_quality() {
+        use super::perf_quality;
+        assert_eq!(perf_quality(1.0), 5);
+        // NVIDIA NGX rejects PerfQualityValue::UltraQuality (4) with 0xbad00010
+        // (UnsupportedParameter) on nvngx_dlss.dll; 0.77 scales must use MaxQuality (2).
+        assert_eq!(perf_quality(0.77), 2);
+        assert_eq!(perf_quality(2656.0 / 3440.0), 2);
+        assert_eq!(perf_quality(0.667), 2);
+        assert_eq!(perf_quality(0.58), 1);
+        assert_eq!(perf_quality(0.50), 0);
+        assert_eq!(perf_quality(0.333), 3);
     }
 }
 

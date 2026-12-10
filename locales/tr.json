@@ -264,6 +264,8 @@
         "setting.decoration_texture_shift.label": "Dekor doku ölçeği",
         "setting.deepsurface_quality.about": "Derin yüzeylerin kalitesi (şekil değiştiren kar, çamur, kum).",
         "setting.deepsurface_quality.label": "Derin yüzey kalitesi",
+        "setting.depth_of_field.about": "Oyunun alan derinliği bulanıklığı. Kapalı olduğunda yerinde dolaylı bileşim karıştırması atlanır (derleme 1.0.2.1).",
+        "setting.depth_of_field.label": "Alan derinliği",
         "setting.desired_fps.about": "Sınır dışında oyunun tuttuğu kare hızı; okuyucu bulunamadı.",
         "setting.desired_fps.label": "Hedef kare hızı",
         "setting.directional_screen_space_shadow_quality.about": "Güneşin ekran alanı gölgelerinin kalitesi.",
