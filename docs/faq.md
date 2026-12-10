@@ -19,6 +19,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
   - **`series-s.cmd`** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
   - **`series-x.cmd`** defaults to `3840x2160` (4K) output (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
   - **Playing Series X below 4K (to reduce VRAM usage):** You can set output resolution to `2560x1440` (`1440p`), `1920x1080` (`1080p`), `1664x936` (`936p`), or `1280x720` (`720p`) via **`F10` → Picture → `Resolution`** (requires restart), `settings.ini` (`resolution = 1440p`), or `$env:LARP_RESOLUTION = '1440p'`. The retail UI pool (`+0x247AD4A`) is patched automatically so HUD/menus stay scaled properly while render-target/G-buffer VRAM drops substantially. Combine with **`--card-budget <MB>`** / **`--stream-budget <MB>`** or **`Texture Detail`** in `F10` if needed.
+  - **Custom output sizes:** `LARP_RESOLUTION` accepts only the seven listed output sizes (plus `4k`/`2160p`, `1440p`, `1080p`, `936p`, and `720p` aliases); arbitrary sizes such as `854x480` are ignored. For a smaller internal render, keep a supported output size and lower **`Upscaler Scale`** in `F10`.
   - When you press **`Alt + Enter`** for Borderless Fullscreen, the window stretches cleanly to fill your monitor.
 
 ---
