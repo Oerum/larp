@@ -23,26 +23,27 @@ pub fn put_u30(out: &mut Vec<u8>, mut value: u32) {
     }
 }
 
+fn read_u30(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for shift in (0..35).step_by(7) {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        if shift == 28 && byte & 0xfc != 0 {
+            return None;
+        }
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// Rename selected package-qualified QNames in a DoABC constant pool. Only
 /// the local name changes; all other multinames, pool indices and bytecode
 /// remain intact. This frees an asset class name for a live replacement
 /// without changing unrelated classes that share the same local-name string.
 pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u8>> {
-    fn uint(bytes: &[u8], at: &mut usize) -> Option<u32> {
-        let mut value = 0u32;
-        for shift in (0..35).step_by(7) {
-            let byte = *bytes.get(*at)?;
-            *at += 1;
-            if shift == 28 && byte & 0xf0 != 0 {
-                return None;
-            }
-            value |= u32::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
-    }
     let mut at = 4 + body.get(4..)?.iter().position(|&b| b == 0)? + 1;
     // ABC 46.16, used by these AS3 movies.
     if body.get(at..at + 4)? != [16, 0, 46, 0] {
@@ -50,31 +51,31 @@ pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u
     }
     at += 4;
     for _ in 0..2 {
-        let count = uint(body, &mut at)?;
+        let count = read_u30(body, &mut at)?;
         if count as usize > body.len().saturating_sub(at) + 1 {
             return None;
         }
         for _ in 1..count {
-            uint(body, &mut at)?;
+            read_u30(body, &mut at)?;
         }
     }
-    let doubles = uint(body, &mut at)?.saturating_sub(1) as usize;
+    let doubles = read_u30(body, &mut at)?.saturating_sub(1) as usize;
     at = at.checked_add(doubles.checked_mul(8)?)?;
     body.get(..at)?;
     let pool_start = at;
-    let count = uint(body, &mut at)?;
+    let count = read_u30(body, &mut at)?;
     if count as usize > body.len().saturating_sub(at) + 1 {
         return None;
     }
     let mut strings = vec![Vec::new()];
     for _ in 1..count {
-        let len = uint(body, &mut at)? as usize;
+        let len = read_u30(body, &mut at)? as usize;
         let end = at.checked_add(len)?;
         strings.push(body.get(at..end)?.to_vec());
         at = end;
     }
     let pool_end = at;
-    let count = uint(body, &mut at)?;
+    let count = read_u30(body, &mut at)?;
     if count as usize > body.len().saturating_sub(at) + 1 {
         return None;
     }
@@ -85,23 +86,23 @@ pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u
             return None;
         }
         at += 1;
-        namespaces.push(uint(body, &mut at)?);
+        namespaces.push(read_u30(body, &mut at)?);
     }
-    let count = uint(body, &mut at)?;
+    let count = read_u30(body, &mut at)?;
     if count as usize > body.len().saturating_sub(at) + 1 {
         return None;
     }
     for _ in 1..count {
-        let count = uint(body, &mut at)?;
+        let count = read_u30(body, &mut at)?;
         if count as usize > body.len().saturating_sub(at) {
             return None;
         }
         for _ in 0..count {
-            uint(body, &mut at)?;
+            read_u30(body, &mut at)?;
         }
     }
     let multinames_start = at;
-    let count = uint(body, &mut at)?;
+    let count = read_u30(body, &mut at)?;
     if count as usize > body.len().saturating_sub(at) + 1 {
         return None;
     }
@@ -113,8 +114,8 @@ pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u
         let kind = *body.get(at)?;
         at += 1;
         if matches!(kind, 0x07 | 0x0d) {
-            let ns = uint(body, &mut at)?;
-            let name = uint(body, &mut at)?;
+            let ns = read_u30(body, &mut at)?;
+            let name = read_u30(body, &mut at)?;
             let package = strings.get(*namespaces.get(ns as usize)? as usize)?;
             let local = strings.get(name as usize)?;
             let selected = names.iter().any(|full| {
@@ -138,20 +139,20 @@ pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u
                 0x09 | 0x0e => 2,
                 0x11 | 0x12 => 0,
                 0x1d => {
-                    uint(body, &mut at)?;
-                    let args = uint(body, &mut at)?;
+                    read_u30(body, &mut at)?;
+                    let args = read_u30(body, &mut at)?;
                     if args as usize > body.len().saturating_sub(at) {
                         return None;
                     }
                     for _ in 0..args {
-                        uint(body, &mut at)?;
+                        read_u30(body, &mut at)?;
                     }
                     0
                 }
                 _ => return None,
             };
             for _ in 0..fields {
-                uint(body, &mut at)?;
+                read_u30(body, &mut at)?;
             }
             multinames.extend(body.get(start..at)?);
         }
@@ -603,7 +604,7 @@ impl Abc {
 
 #[cfg(test)]
 mod tests {
-    use super::{Abc, put_u30, rename_asset_classes};
+    use super::{Abc, put_u30, read_u30, rename_asset_classes};
 
     // Decode the constant pools produced by this writer independently of
     // the rewriter; the remaining ABC must stay byte-for-byte identical.
@@ -723,6 +724,18 @@ mod tests {
             put_u30(&mut out, value);
         }
         assert_eq!(out, [0x00, 0x7F, 0x80, 0x01, 0xFF, 0x7F, 0x80, 0x80, 0x01]);
+    }
+
+    #[test]
+    fn u30_reader_rejects_bits_above_the_30_bit_limit() {
+        let mut at = 0;
+        assert_eq!(
+            read_u30(&[0xff, 0xff, 0xff, 0xff, 0x03], &mut at),
+            Some(0x3fff_ffff)
+        );
+
+        let mut at = 0;
+        assert_eq!(read_u30(&[0xff, 0xff, 0xff, 0xff, 0x04], &mut at), None);
     }
 
     #[test]

@@ -78,7 +78,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,7 @@ use windows::core::Interface;
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
+use crate::present_queue::PresentQueue;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
@@ -1306,12 +1307,16 @@ struct Waiting {
 }
 
 impl OnPresentQueue {
-    fn new(host: &Host) -> Option<OnPresentQueue> {
-        if crate::present_queue::fallback_forced() {
-            return None;
-        }
+    fn new(host: &Host, present_queue: Option<&PresentQueue>) -> Option<OnPresentQueue> {
+        present_queue?;
         // SAFETY: plain object creation.
-        let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let fence = (!crate::present_queue::fallback_forced())
+            .then(|| unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok())
+            .flatten();
+        let Some(fence) = fence else {
+            tracing::warn!("frame generation: no present-side fence; its lists run on the graphics queue");
+            return None;
+        };
         Some(OnPresentQueue {
             fence,
             sent: 0,
@@ -1348,7 +1353,9 @@ enum Next {
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
-    /// Where the swap chain is on the present queue (`crate::present_queue`).
+    /// The swap chain's dedicated owner, also used when FG lists fall back.
+    present_queue: Option<&'static PresentQueue>,
+    /// Lists and resources kept for that queue, including after a queue change.
     on_queue: Option<OnPresentQueue>,
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
@@ -1384,6 +1391,157 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
+    mid: Midframe,
+}
+
+static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
+static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
+/// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
+/// unset defaults to on under Wine/Proton where drivers such as RADV expose a
+/// single graphics queue, and off on native Windows).
+fn midframe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::host::on_wine(),
+    })
+}
+
+struct Midframe {
+    prev_lists: f64,
+    split_frac: f64,
+    /// Pending GPU fence observations: `(fence_value, is_generated, was_injected)`.
+    observe: VecDeque<(u64, bool, bool)>,
+    last_gpu_gen: Option<Instant>,
+    last_gpu_kept: Option<Instant>,
+    last_dt_gen_to_kept: Option<(f64, bool)>,
+}
+
+impl Midframe {
+    fn new() -> Self {
+        Self {
+            prev_lists: 0.0,
+            split_frac: 0.50,
+            observe: VecDeque::new(),
+            last_gpu_gen: None,
+            last_gpu_kept: None,
+            last_dt_gen_to_kept: None,
+        }
+    }
+
+    /// Updates smoothed command-list count from the completed frame and returns
+    /// the next frame's injection threshold (0 when midframe pacing should not arm).
+    fn arm_for_next_frame(&mut self, prev: usize, each: u32) -> usize {
+        if prev > 0 {
+            self.prev_lists = if self.prev_lists == 0.0 {
+                prev as f64
+            } else {
+                self.prev_lists * 0.85 + prev as f64 * 0.15
+            };
+        }
+        if each == 1 && self.prev_lists >= 4.0 {
+            (self.prev_lists * self.split_frac).round().clamp(1.0, self.prev_lists) as usize
+        } else {
+            0
+        }
+    }
+
+    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
+        if self.observe.len() >= 12 {
+            self.observe.pop_front();
+        }
+        self.observe.push_back((fence, is_gen, injected));
+    }
+
+    /// Records one completed GPU present timestamp and nudges `split_frac` so
+    /// `Gen -> Kept` and `Kept -> Gen` converge to an equal 50/50 split.
+    fn record_gpu_completion(&mut self, now: Instant, is_gen: bool, injected: bool) {
+        if is_gen {
+            if let Some(t_kept) = self.last_gpu_kept {
+                let dt2 = now.saturating_duration_since(t_kept).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt2)
+                    && let Some((dt1, was_injected)) = self.last_dt_gen_to_kept.take()
+                    && was_injected
+                {
+                    let total = dt1 + dt2;
+                    if (4.0..=150.0).contains(&total) {
+                        let ratio = dt1 / total;
+                        let err = (ratio - 0.50).clamp(-0.20, 0.20);
+                        self.split_frac = (self.split_frac - 0.10 * err).clamp(0.10, 0.90);
+                    }
+                }
+            }
+            self.last_gpu_gen = Some(now);
+        } else {
+            if let Some(t_gen) = self.last_gpu_gen {
+                let dt1 = now.saturating_duration_since(t_gen).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt1) {
+                    self.last_dt_gen_to_kept = Some((dt1, injected));
+                }
+            }
+            self.last_gpu_kept = Some(now);
+        }
+    }
+
+    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+        // SAFETY: our fence.
+        let done = unsafe { fence.GetCompletedValue() };
+        let now = Instant::now();
+        while let Some(&(val, is_gen, injected)) = self.observe.front() {
+            if done < val {
+                break;
+            }
+            self.observe.pop_front();
+            self.record_gpu_completion(now, is_gen, injected);
+        }
+    }
+}
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        MIDFRAME_TARGET.store(0, Release);
+    }
+}
+
+/// Called on the graphics submission thread right after a batch of `n_lists`
+/// command lists has been sent to `GRAPHICS` (with no `Host` lock held).
+/// When `LARP_FG_MIDFRAME` is active and `Kept(N)` is still waiting while Frame N+1
+/// crosses the self-calibrated GPU-work midpoint, injects `Kept(N)` directly
+/// onto `GRAPHICS` so `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)` split the
+/// GPU frame evenly on a single graphics queue.
+pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
+    if !midframe_on() || n_lists == 0 {
+        return;
+    }
+    let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    let mut presenting = held(&PRESENTING);
+    let Some(p) = presenting.as_mut() else {
+        MIDFRAME_TARGET.store(0, Release);
+        return;
+    };
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    MIDFRAME_TARGET.store(0, Release);
+    if let Some((_, shown)) = p.waiting.pop_front() {
+        p.anchor = None;
+        let before = p.sent;
+        p.show(host, shown);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, false, true);
+        }
+        drop(presenting);
+        WAITING.notify_one();
+    }
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1400,23 +1558,17 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 static WAITING: Condvar = Condvar::new();
 
 impl Presenting {
-    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
+    fn new(
+        host: &Host,
+        swap_chain: &IDXGISwapChain3,
+        present_queue: Option<&'static PresentQueue>,
+        window: ([u32; 2], DXGI_FORMAT),
+    ) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-        // Without a fence for its side on the present queue, frame
-        // generation's lists run on the graphics queue as they did before
-        // that queue, and only its presents wait across ([`Self::present`]).
-        let on_queue = crate::present_queue::get().and_then(|_| {
-            let side = OnPresentQueue::new(host);
-            if side.is_none() {
-                tracing::warn!(
-                    "frame generation: its pictures are put into the swap chain on the graphics queue, not on the present queue (no fence for it)"
-                );
-            }
-            side
-        });
         Some(Presenting {
-            on_queue,
+            present_queue,
+            on_queue: OnPresentQueue::new(host, present_queue),
             swap_chain: swap_chain.clone(),
             window,
             fence,
@@ -1434,7 +1586,28 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            mid: Midframe::new(),
         })
+    }
+
+    fn use_swap_chain(&mut self, host: &Host, swap_chain: &IDXGISwapChain3, present_queue: Option<&'static PresentQueue>) {
+        if self.swap_chain != *swap_chain {
+            self.swap_chain = swap_chain.clone();
+            self.present_queue = present_queue;
+            if self.on_queue.is_none() {
+                self.on_queue = OnPresentQueue::new(host, present_queue);
+            }
+        }
+    }
+
+    fn on_queue(&self) -> Option<&OnPresentQueue> {
+        self.present_queue?;
+        self.on_queue.as_ref()
+    }
+
+    fn on_queue_mut(&mut self) -> Option<&mut OnPresentQueue> {
+        self.present_queue?;
+        self.on_queue.as_mut()
     }
 
     /// With the card's time summed (`crate::cardzones::times`): every list
@@ -1505,7 +1678,7 @@ impl Presenting {
     /// `made_by` (the list that made what it reads); signals the present
     /// side's fence behind it.
     fn run_on_present_queue(&mut self, host: &Host, made_by: u64, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        let Some(present) = crate::present_queue::get() else { return false };
+        let Some(present) = self.present_queue else { return false };
         let made_on = self.fence.clone();
         let Some(side) = self.on_queue.as_mut() else { return false };
         // SAFETY: our fence.
@@ -1585,9 +1758,7 @@ impl Presenting {
         // queue: only that queue may write the buffer, so the list draws
         // into a texture of its own, copied there at the present.
         let staged = match on_queue {
-            None if self.on_queue.is_none() => {
-                crate::present_queue::get().and_then(|own| own.staging(&host.device, &buffer))
-            }
+            None if self.on_queue().is_none() => self.present_queue.and_then(|own| own.staging(&host.device, &buffer)),
             _ => None,
         };
         let back = staged.clone().unwrap_or_else(|| buffer.clone());
@@ -1635,10 +1806,10 @@ impl Presenting {
             None => {
                 // Our list on the graphics queue, the swap chain on the
                 // present queue: the list waits until what it writes is free.
-                if self.on_queue.is_none()
-                    && let Some(own) = crate::present_queue::get()
+                if self.on_queue().is_none()
+                    && let Some(own) = self.present_queue
                 {
-                    own.before_copy(host.graphics_queue());
+                    own.before_copy(host);
                 }
                 self.run(host, CARD_SHOWN, |list, _| record(list))
             }
@@ -1672,7 +1843,7 @@ impl Presenting {
     /// the generated pictures are let go and the title's own are shown now,
     /// in order.
     fn let_go(&mut self, host: &Host, before: u64) {
-        while let Some(side) = self.on_queue.as_mut()
+        while let Some(side) = self.on_queue_mut()
             && side.waiting.front().is_some_and(|w| w.frame < before)
             && let Some(w) = side.waiting.pop_front()
         {
@@ -1700,7 +1871,7 @@ impl Presenting {
         let interval = self.interval;
         // SAFETY: our fence.
         let made_to = unsafe { self.fence.GetCompletedValue() };
-        let Some(side) = self.on_queue.as_mut() else { return Next::Idle };
+        let Some(side) = self.on_queue_mut() else { return Next::Idle };
         let Some(front) = side.waiting.front() else { return Next::Idle };
         let half_step = interval / (2 * (front.of.max(1) + 1));
         let at = front.at.map(|at| side.last_sent.map_or(at, |last| at.max(last + half_step)));
@@ -1734,23 +1905,22 @@ impl Presenting {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // On the present queue: in this present's turn, until the signal
         // behind it.
-        let turn = crate::present_queue::get().map(|own| own.present());
+        let turn = self.present_queue.map(PresentQueue::present);
         // Our list ran on the graphics queue: the present waits for it,
         // behind the copy of what it drew into the buffer.
-        if self.on_queue.is_none()
+        if self.on_queue().is_none()
             && let Some(turn) = &turn
         {
             match staged {
                 Some((buffer, staging)) => {
-                    turn.copy_to_back(&host.device, host.graphics_queue(), buffer, staging);
+                    turn.copy_to_back(host, buffer, staging);
                 }
                 None => {
-                    turn.behind(host.graphics_queue());
+                    turn.behind(host);
                 }
             }
         }
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        crate::host::presented(host.present_swap_chain(&self.swap_chain, self.present_queue));
         if let Some(turn) = turn {
             turn.presented();
         }
@@ -1760,7 +1930,8 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
-        if self.on_queue.is_some() {
+        MIDFRAME_TARGET.store(0, Release);
+        if self.on_queue().is_some() {
             self.let_go(host, u64::MAX);
             return;
         }
@@ -1802,8 +1973,8 @@ impl Presenting {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         // On the present queue, the set of the title's last frame.
-        let set = self.on_queue.as_ref().map(OnPresentQueue::set);
-        let current = match (set, &self.on_queue) {
+        let set = self.on_queue().map(OnPresentQueue::set);
+        let current = match (set, self.on_queue()) {
             (Some(set), Some(side)) => side.sets[set].as_ref(),
             _ => self.pictures.as_ref(),
         };
@@ -2407,6 +2578,7 @@ fn switch(
     presenting: &mut Option<Presenting>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
+    present_queue: Option<&'static PresentQueue>,
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
 ) -> u32 {
@@ -2437,7 +2609,7 @@ fn switch(
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
-            let Some(made) = Presenting::new(host, swap_chain, window) else {
+            let Some(made) = Presenting::new(host, swap_chain, present_queue, window) else {
                 give_up(generator, format_args!("no fence"), || None);
                 return 0;
             };
@@ -2468,6 +2640,7 @@ fn switch(
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
+    present_queue: Option<&'static PresentQueue>,
     shown: &crate::resource::HostTexture,
     over: &[Over],
     size: [u32; 2],
@@ -2488,21 +2661,19 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
+    let each = switch(&mut presenting, host, swap_chain, present_queue, (window, format), target);
     if each == 0 {
         return false;
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
-    if p.swap_chain != *swap_chain {
-        p.swap_chain = swap_chain.clone();
-    }
+    p.use_swap_chain(host, swap_chain, present_queue);
     // (A frame that steps aside below records no list of ours.)
     p.land();
     // What still waits is shown in the window as it was when it was made.
     // On the present queue the last frame's pictures go on waiting (their
     // set is not the one this frame is generated into); older ones go.
-    match p.on_queue.as_ref().map(|side| side.frame) {
+    match p.on_queue().map(|side| side.frame) {
         Some(last) => p.let_go(host, last),
         None => p.catch_up(host),
     }
@@ -2578,7 +2749,7 @@ pub(crate) fn present(
     }
     // On the present queue: this frame's set, written on the graphics queue
     // only once the last list of ours that read it has run.
-    let set = p.on_queue.as_mut().map(|side| {
+    let set = p.on_queue_mut().map(|side| {
         side.frame += 1;
         let set = side.set();
         if side.read[set] != 0 {
@@ -2847,7 +3018,18 @@ pub(crate) fn present(
     }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
+    let before = p.sent;
     p.show(host, Shown::Generated(0));
+    if midframe_on() {
+        let prev = MIDFRAME_LISTS.swap(0, Relaxed);
+        let target = p.mid.arm_for_next_frame(prev, each);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, true, false);
+            MIDFRAME_TARGET.store(target, Release);
+        } else {
+            MIDFRAME_TARGET.store(0, Release);
+        }
+    }
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
@@ -2863,8 +3045,10 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    MIDFRAME_TARGET.store(0, Release);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     if let Some(side) = p.on_queue.as_mut() {
@@ -2902,6 +3086,17 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// Safety fallback deadline for midframe-paced `Kept(N)` once `Gen(N)` completes
+/// on the GPU at `since + took` (`took >= step / 2`).
+///
+/// While GPU-bound, `graphics_submitted()` normally injects `Kept(N)` earlier at
+/// the 50% command-list mark of frame N+1. If the CPU stalls before reaching that
+/// mark, holding `Kept(N)` past `Gen_completed + step` (`since + took + step`)
+/// cannot improve pacing and only leaves the GPU idle until the stall clears.
+fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
+    since + took + step
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -2910,10 +3105,13 @@ fn pacer() {
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
+            if midframe_on() {
+                p.mid.drain_completed(&p.fence);
+            }
         }
         // On the present queue ([`Presenting::next_on_queue`]).
         if let Some(p) = presenting.as_mut()
-            && p.on_queue.is_some()
+            && p.on_queue().is_some()
         {
             match p.next_on_queue(host, Instant::now()) {
                 Next::Again => {}
@@ -2938,7 +3136,7 @@ fn pacer() {
                     let made = unsafe { fence.GetCompletedValue() } >= value;
                     let seen = Instant::now();
                     if made
-                        && let Some(side) = presenting.as_mut().and_then(|p| p.on_queue.as_mut())
+                        && let Some(side) = presenting.as_mut().and_then(Presenting::on_queue_mut)
                         && side.made.is_none_or(|(f, _)| f != frame)
                     {
                         side.made = Some((frame, seen));
@@ -2962,11 +3160,32 @@ fn pacer() {
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
-            if made || took >= most {
+            let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+            if made || (!mid_armed && took >= most) {
                 p.anchor = None;
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
+                if mid_armed {
+                    let step = p.interval / (each + 1);
+                    if took < step / 2 {
+                        // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
+                        MIDFRAME_TARGET.store(0, Release);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at += took;
+                        }
+                    } else {
+                        // Deep GPU queue (GPU-bound): keep midframe injection armed so
+                        // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
+                        // bound the fallback timer to `Gen_completed + step` so a CPU
+                        // hitch before the 50% mark never leaves the GPU sitting idle.
+                        let safety = midframe_safety_deadline(since, took, step);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at = safety;
+                        }
+                    }
+                } else {
+                    let shift = took.min(most);
+                    for (at, _) in p.waiting.iter_mut() {
+                        *at += shift;
+                    }
                 }
             } else {
                 presenting = WAITING
@@ -2977,19 +3196,36 @@ fn pacer() {
             }
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let observing = midframe_on() && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
         presenting = match due {
+            None if observing => WAITING
+                .wait_timeout(presenting, Duration::from_micros(500))
+                .unwrap_or_else(|e| e.into_inner())
+                .0,
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let wait = if observing {
+                        (at - now).min(Duration::from_micros(500))
+                    } else {
+                        at - now
+                    };
+                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        let before = p.sent;
                         p.show(host, shown);
+                        if midframe_on() {
+                            MIDFRAME_TARGET.store(0, Release);
+                            if p.sent > before {
+                                p.mid.push_observe(p.sent, false, false);
+                            }
+                        }
                     }
                     presenting
                 }
@@ -3464,7 +3700,7 @@ mod streamline_camera_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, Instant, anchor_wait_cap, clamp_step, midframe_safety_deadline};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -3501,6 +3737,19 @@ mod pacing_tests {
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
     }
+
+    #[test]
+    fn midframe_safety_deadline_matches_gen_completed_plus_step() {
+        let since = Instant::now();
+        let interval = Duration::from_millis(30);
+        let step = interval / 2; // 15 ms
+        // Borderline CPU/GPU case: Gen(N) finishes after 10 ms (took >= step/2).
+        // Safety deadline must be Gen_completed + step (25 ms), not 1.5 * interval (45 ms).
+        let took = Duration::from_millis(10);
+        let deadline = midframe_safety_deadline(since, took, step);
+        assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
+        assert!(deadline < since + interval.mul_f32(1.5));
+    }
 }
 
 #[cfg(test)]
@@ -3533,5 +3782,60 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod midframe_tests {
+    use super::{Duration, Instant, Midframe};
+
+    #[test]
+    fn midframe_converges_when_kept_too_late_or_too_early() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, true, false);
+        // Simulate Kept consistently finishing too late (20 ms after Gen, 5 ms before next Gen).
+        for _ in 0..10 {
+            t += Duration::from_millis(20);
+            mid.record_gpu_completion(t, false, true);
+            t += Duration::from_millis(5);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert!(mid.split_frac < 0.35, "split_frac should move earlier when Kept lands late: {}", mid.split_frac);
+        assert!(mid.split_frac >= 0.10, "split_frac must stay clamped >= 0.10");
+
+        // Now simulate Kept consistently finishing too early (4 ms after Gen, 21 ms before next Gen).
+        let before = mid.split_frac;
+        for _ in 0..40 {
+            t += Duration::from_millis(4);
+            mid.record_gpu_completion(t, false, true);
+            t += Duration::from_millis(21);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert!(mid.split_frac > before + 0.30, "split_frac should move later when Kept lands early: {}", mid.split_frac);
+        assert!(mid.split_frac <= 0.90, "split_frac must stay clamped <= 0.90");
+    }
+
+    #[test]
+    fn midframe_ignores_timer_frames_for_split_adjustment() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, true, false);
+        for _ in 0..10 {
+            t += Duration::from_millis(22);
+            mid.record_gpu_completion(t, false, false);
+            t += Duration::from_millis(3);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert_eq!(mid.split_frac, 0.50, "non-injected timer frames must not alter split_frac");
+    }
+
+    #[test]
+    fn midframe_arms_only_for_2x_with_enough_lists() {
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(2, 1), 0, "tiny frames should not arm midframe");
+        assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
+        let target = mid.arm_for_next_frame(200, 1);
+        assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
     }
 }

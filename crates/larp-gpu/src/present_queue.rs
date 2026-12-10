@@ -30,6 +30,7 @@ use windows::core::Interface;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::dlssfg::{Tried, free_or_new, settle};
+use crate::host::Host;
 
 pub(crate) struct PresentQueue {
     queue: ID3D12CommandQueue,
@@ -259,11 +260,6 @@ pub(crate) fn make(device: &ID3D12Device, nvidia: bool) -> Option<&'static Prese
         .as_ref()
 }
 
-/// The present queue, if the swap chain was made on it.
-pub(crate) fn get() -> Option<&'static PresentQueue> {
-    QUEUE.get().and_then(Option::as_ref)
-}
-
 impl PresentQueue {
     /// The queue, its fences and its event on `device`.
     fn new(device: &ID3D12Device) -> windows::core::Result<PresentQueue> {
@@ -297,15 +293,17 @@ impl PresentQueue {
     }
 
     /// What is sent to this queue next runs behind everything sent to
-    /// `graphics` so far: the title's plain present behind its copy into
+    /// the graphics queue so far: the title's plain present behind its copy into
     /// the swap chain's buffer. False if it does not (the graphics queue's
     /// signal or this queue's wait was not sent); this queue never waits
     /// for a value whose signal was not sent ([`Signals`]).
-    fn behind(&self, graphics: &ID3D12CommandQueue) -> bool {
+    fn behind(&self, host: &Host) -> bool {
         let waited = self
             .behind_sent
             // SAFETY: a live queue and our fence.
-            .signal(|value| unsafe { graphics.Signal(&self.behind, value) })
+            .signal(|value| {
+                host.with_queue(crate::queues::GRAPHICS, |graphics| unsafe { graphics.Signal(&self.behind, value) })
+            })
             // SAFETY: our queue and fence, the value's signal sent just before.
             .and_then(|value| unsafe { self.queue.Wait(&self.behind, value) });
         if let Err(e) = &waited {
@@ -320,14 +318,15 @@ impl PresentQueue {
         Present { queue: self, turn: self.after_sent.turn() }
     }
 
-    /// What is sent to `graphics` next (the title's plain copy into the
+    /// What is sent to the graphics queue next (the title's plain copy into the
     /// swap chain's buffer) runs behind this queue's last present whose
     /// signal was sent.
-    pub(crate) fn before_copy(&self, graphics: &ID3D12CommandQueue) {
+    pub(crate) fn before_copy(&self, host: &Host) {
         let value = self.after_sent.sent();
         if value != 0 {
             // SAFETY: a live queue and our fence, the value's signal sent.
-            if let Err(e) = unsafe { graphics.Wait(&self.after, value) } {
+            let waited = host.with_queue(crate::queues::GRAPHICS, |graphics| unsafe { graphics.Wait(&self.after, value) });
+            if let Err(e) = waited {
                 tracing::warn!(error = %e, "presents: the graphics queue does not wait for the last present");
             }
         }
@@ -451,8 +450,8 @@ pub(crate) struct Present<'a> {
 impl Present<'_> {
     /// [`PresentQueue::behind`]: a present that draws nothing into the
     /// swap chain's buffer itself.
-    pub(crate) fn behind(&self, graphics: &ID3D12CommandQueue) -> bool {
-        self.queue.behind(graphics)
+    pub(crate) fn behind(&self, host: &Host) -> bool {
+        self.queue.behind(host)
     }
 
     /// The title's plain present: this queue waits for the graphics queue's
@@ -462,12 +461,11 @@ impl Present<'_> {
     /// wait was not sent, as `staging` may not be drawn yet.
     pub(crate) fn copy_to_back(
         &self,
-        device: &ID3D12Device,
-        graphics: &ID3D12CommandQueue,
+        host: &Host,
         buffer: &ID3D12Resource,
         staging: &ID3D12Resource,
     ) -> bool {
-        if !self.queue.behind(graphics) {
+        if !self.queue.behind(host) {
             return false;
         }
         // The value `presented` signals behind this present: no other
@@ -480,9 +478,9 @@ impl Present<'_> {
             // SAFETY: plain object creation.
             let made = unsafe {
                 (|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)> {
-                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                     let list: ID3D12GraphicsCommandList =
-                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                     list.Close()?;
                     Ok((allocator, list, 0))
                 })()
@@ -539,6 +537,44 @@ impl Present<'_> {
     }
 }
 
+#[cfg(test)]
+fn warp_device() -> windows::core::Result<ID3D12Device> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+    // SAFETY: plain DXGI and D3D12 calls with valid out pointers.
+    unsafe {
+        let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumWarpAdapter()?;
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+        Ok(device.expect("a device"))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn present_queue_lock_follows_the_swap_chain_owner() {
+    use std::sync::TryLockError;
+
+    let lock = Mutex::new(());
+    let shared = || crate::host::with_present_lock(&lock, None, || {
+        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+    });
+    shared();
+
+    let device = match warp_device() {
+        Ok(device) => device,
+        Err(e) => {
+            eprintln!("no device on the software adapter ({e}): dedicated queue not checked here");
+            return;
+        }
+    };
+    let own = PresentQueue::new(&device).expect("a dedicated queue");
+    crate::host::with_present_lock(&lock, Some(&own), || assert!(lock.try_lock().is_ok()));
+    // A shared swap chain still takes the lock with a dedicated queue available.
+    shared();
+}
+
 /// On a real queue (the software adapter, WARP: no graphics card needed):
 /// while the queue is held up, [`PresentQueue::idle`]'s wait runs out and
 /// the earlier pictures are kept; once the queue has run, the next call
@@ -547,22 +583,9 @@ impl Present<'_> {
 #[cfg(test)]
 #[test]
 fn a_queue_that_has_not_run_keeps_the_earlier_pictures_until_it_has() {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-    use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter};
 
-    // SAFETY: plain DXGI and D3D12 calls with valid out pointers.
-    let made = unsafe {
-        (|| -> windows::core::Result<ID3D12Device> {
-            let adapter: IDXGIAdapter =
-                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumWarpAdapter()?;
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
-            Ok(device.expect("a device"))
-        })()
-    };
-    let device = match made {
+    let device = match warp_device() {
         Ok(device) => device,
         Err(e) => {
             eprintln!("no device on the software adapter ({e}): not checked here");
