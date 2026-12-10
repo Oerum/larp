@@ -2593,10 +2593,28 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
+    if at == 0 || at > usize::MAX as u64 - 24 {
         return Err(Refusal::Unreadable);
+    }
+    let (kind, flags, count, layout, descs) = if cfg!(feature = "diagnostics")
+        || crate::regions::touches_owned(at as usize, 24)
+    {
+        // Keep every logical read, including after a failed field, for per-reader accounting.
+        let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
+            (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
+        else {
+            return Err(Refusal::Unreadable);
+        };
+        (kind, flags, count, layout, descs)
+    } else {
+        let mut bytes = [0; 24];
+        if !crate::host::read_title(at as *const u8, &mut bytes) {
+            return Err(Refusal::Unreadable);
+        }
+        let [kind, flags, count, layout] = std::array::from_fn(|i| {
+            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        (kind, flags, count, layout, u64::from_le_bytes(bytes[16..].try_into().unwrap()))
     };
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
@@ -5287,6 +5305,57 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::{Refusal, header};
+
+    #[test]
+    fn input_header_reads_unaligned_fields_and_preserves_layout_refusal() {
+        #[repr(align(8))]
+        struct Buffer([u8; 25]);
+
+        let mut buffer = Buffer([0; 25]);
+        let bytes = &mut buffer.0[1..];
+        let at = bytes.as_ptr() as u64;
+        bytes[4..8].copy_from_slice(&0xFFFF_FF95u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&13u32.to_le_bytes());
+        bytes[16..24].copy_from_slice(&0xFEDC_BA98_7654_3210u64.to_le_bytes());
+
+        let decoded = header(at).unwrap();
+        assert!(decoded.top);
+        assert_eq!((decoded.flags, decoded.count, decoded.descs), (0x15, 13, 0xFEDC_BA98_7654_3210));
+
+        bytes[0] = 1;
+        bytes[12] = 2;
+        assert_eq!(header(at).err(), Some(Refusal::Layout));
+        bytes[8] = 0;
+        let empty = header(at).unwrap();
+        assert!(!empty.top);
+        assert_eq!(empty.count, 0);
+    }
+
+    #[test]
+    fn input_header_rejects_bad_addresses_and_counts_later_taken_field_after_failure() {
+        assert_eq!(header(0).err(), Some(Refusal::Unreadable));
+        assert_eq!(header(u64::MAX - 15).err(), Some(Refusal::Unreadable));
+
+        let counts = || {
+            crate::regions::stale_readers()
+                .into_iter()
+                .filter(|(reader, _, _)| reader.starts_with(concat!(file!(), ":")))
+                .fold((0, 0), |(reads, bytes), (_, n, len)| (reads + n, bytes + len))
+        };
+        // The source is below Windows' minimum address. Only the last field meets Taken.
+        let at = 0x100;
+        let before = counts();
+        assert!(crate::regions::take(at + 17, 1));
+        let result = header(at as u64);
+        assert!(crate::regions::untake(at + 17));
+        assert_eq!(result.err(), Some(Refusal::Unreadable));
+        assert_eq!(counts(), (before.0 + 1, before.1 + 8));
     }
 }
 

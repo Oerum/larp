@@ -1841,6 +1841,8 @@ impl<T> Picked<T> {
     }
 }
 
+type WatchedSlots = std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<u32>>;
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -1856,8 +1858,9 @@ struct Picks<T = crate::shadow::Shadow> {
     slots: crate::host::FastMap<u32, Picked<T>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
-    /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The slots of each watched range, grouped by the number of bytes needed
+    /// to represent its width. A wide watch only widens searches in its tree.
+    by_watch: Vec<WatchedSlots>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1977,6 +1980,10 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl<T> Picks<T> {
+    fn watch_class((start, end): (u64, u64)) -> usize {
+        (64 - end.saturating_sub(start).leading_zeros()).div_ceil(8) as usize
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -2017,10 +2024,11 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
+        let tree = &mut self.by_watch[Self::watch_class(was.watch)];
+        if let Some(at) = tree.get_mut(&was.watch) {
             at.remove(&slot);
             if at.is_empty() {
-                self.by_watch.remove(&was.watch);
+                tree.remove(&was.watch);
             }
         }
         Some(was)
@@ -2056,7 +2064,11 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let class = Self::watch_class(picked.watch);
+        if class >= self.by_watch.len() {
+            self.by_watch.resize_with(class + 1, WatchedSlots::new);
+        }
+        self.by_watch[class].entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -2071,6 +2083,52 @@ impl<T> Picks<T> {
         self.take(slot);
         if let Some(now) = now {
             self.put(slot, now);
+        }
+    }
+
+    /// Appends each slot once if a sorted, disjoint, nonempty change meets its watch.
+    fn append_changed_slots(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
+        let Some(&(first, _)) = changes.first() else { return };
+        let last = changes.last().unwrap().1;
+        for (class, tree) in self.by_watch.iter().enumerate() {
+            if tree.is_empty() {
+                continue;
+            }
+            // The largest width representable in this class, including zero
+            // in class 0 and u64::MAX in class 8.
+            let width = u64::MAX.checked_shr(64 - class as u32 * 8).unwrap_or(0);
+            if changes.len() > tree.len() {
+                // Use binary search when there are more changes than groups.
+                for (&watch, at) in tree.range((first.saturating_sub(width), 0)..(last, 0)) {
+                    if meets(changes, watch) {
+                        slots.extend(at.iter().copied());
+                    }
+                }
+                continue;
+            }
+            let mut remaining = changes;
+            while let Some(&(first, _)) = remaining.first() {
+                // A change can only meet watches starting in its window
+                // [start - width, end). Join touching and overlapping windows
+                // so each watch is visited at most once per pass.
+                let mut count = 1;
+                while count < remaining.len() && remaining[count].0.saturating_sub(width) <= remaining[count - 1].1 {
+                    count += 1;
+                }
+                let (batch, rest) = remaining.split_at(count);
+                let mut next = 0;
+                for (&(start, end), at) in tree.range((first.saturating_sub(width), 0)..(batch[count - 1].1, 0)) {
+                    // The last change in the batch ends past this start by
+                    // the upper bound above. Earlier changes can only expire.
+                    while batch[next].1 <= start {
+                        next += 1;
+                    }
+                    if batch[next].0 < end {
+                        slots.extend(at.iter().copied());
+                    }
+                }
+                remaining = rest;
+            }
         }
     }
 
@@ -4249,12 +4307,7 @@ impl State {
                 }
                 let released = slots.len();
                 if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.append_changed_slots(&joined(changes), &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -8743,6 +8796,10 @@ mod hud_scissors_reuse_tests {
 }
 
 #[cfg(test)]
+#[path = "draw_watch_tests.rs"]
+mod watch_tests;
+
+#[cfg(test)]
 mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -8821,7 +8878,7 @@ mod picks_tests {
         assert_eq!(snap_sorted(&mut picks), Vec::<(u32, u64, u64)>::new());
         assert_eq!(picks.views, 0);
         assert!(picks.by_entry.is_empty());
-        assert!(picks.by_watch.is_empty());
+        assert!(picks.by_watch.iter().all(|tree| tree.is_empty()));
     }
 
     #[test]

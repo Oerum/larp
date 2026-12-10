@@ -32,7 +32,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -290,7 +290,7 @@ impl Pending {
         if keep_resident {
             return false;
         }
-        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue = QUEUE.lock();
         if self.asked.load(Ordering::Relaxed) != u64::MAX {
             return false;
         }
@@ -1134,7 +1134,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock();
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
         queue.requested.push_front(p.clone());
@@ -1161,7 +1161,7 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let _queue = QUEUE.lock();
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
         return false;
@@ -1188,7 +1188,7 @@ fn make_here(p: &Pending) {
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
 static MADE_HERE: AtomicU64 = AtomicU64::new(0);
 /// Title threads making a pipeline now ([`make_here`]), workers making one
-/// now, and workers started ([`workers`]).
+/// now, and live workers ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
@@ -1356,7 +1356,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && !p.computes()
         && in_world_load(
             PHASES_HOOKED.load(Ordering::Relaxed),
-            HOLD.load(Ordering::Relaxed),
+            holding_input(),
             PHASES_DONE.load(Ordering::Relaxed),
             HOLD_ENDED_MS.load(Ordering::Relaxed),
             crate::host::now_ms(),
@@ -1449,10 +1449,11 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
 /// The menu's hold ended: opens the world-load window ([`in_world_load`]).
 /// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
-fn note_hold_ended() {
+fn end_hold() {
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
+    QUEUE.release_hold(&QUEUE.lock());
 }
 
 /// Called when the detour of the title's render-phase build is placed.
@@ -1482,7 +1483,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    QUEUE.holding.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -1578,9 +1579,6 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title is kept at its menu ([`holding_input`]).
-static HOLD: AtomicBool = AtomicBool::new(false);
-
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
 /// with the listed pipelines queued. The title's menu shows and its world
@@ -1591,7 +1589,7 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    QUEUE.holding.load(Ordering::Relaxed)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -1693,12 +1691,11 @@ fn progress() {
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
-            let hold = HOLD.load(Ordering::Relaxed);
+            let hold = holding_input();
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
+                    end_hold();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1732,7 +1729,7 @@ fn progress() {
                         preload_done(made);
                     }
                 }
-                if !HOLD.load(Ordering::Relaxed) {
+                if !holding_input() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
@@ -1752,8 +1749,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        end_hold();
     }
 }
 
@@ -1976,8 +1972,43 @@ impl Queue {
         self.queued.remove(at)
     }
 }
-static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static AVAILABLE: Condvar = Condvar::new();
+struct WorkQueue {
+    pending: Mutex<Queue>,
+    available: Condvar,
+    /// Set before starting workers. Cleared under the queue lock.
+    holding: AtomicBool,
+}
+
+impl WorkQueue {
+    const fn new(holding: bool) -> Self {
+        Self { pending: Mutex::new(Queue::new()), available: Condvar::new(), holding: AtomicBool::new(holding) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn release_hold(&self, _queue: &MutexGuard<'_, Queue>) {
+        // Order release and wakeup with every worker's claim or wait.
+        self.holding.store(false, Ordering::Relaxed);
+        self.available.notify_all();
+    }
+
+    fn next(&self, mut queue: MutexGuard<'_, Queue>, worker: usize, steady: usize) -> Option<Arc<Pending>> {
+        loop {
+            if leaves(worker, steady, self.holding.load(Ordering::Relaxed)) {
+                queue.done(worker);
+                return None;
+            }
+            if let Some(p) = queue.pop(worker) {
+                return Some(p);
+            }
+            queue = self.available.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+static QUEUE: WorkQueue = WorkQueue::new(false);
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1993,32 +2024,21 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock();
     if let Some(new) = queue.push(p, priority) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        QUEUE.available.notify_one();
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
-        }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
-    }
-}
-
-/// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24. A worker is busy for the whole of a compile (the
-/// driver's compiler runs on the calling thread), and the whole set is
-/// made while the title stands at its menu ([`holding_input`]), where it
-/// has little to do itself. On a 32-thread PC (16 cores) the
+/// How many workers make pipelines during play ([`default_workers_for`])
+/// and while the title is held at its menu ([`hold_workers_for`]). A worker
+/// runs the driver's compiler on its own thread for the whole compile.
+/// On a 32-thread PC (16 cores) the
 /// driver's compiles run side by side, at a cost each: the 176 compute
 /// pipelines over 0.2 s that one run made one or two at a time took 344 s
 /// there, 427 s with eight in flight (1.24 times as long each)
@@ -2027,9 +2047,7 @@ fn next(worker: usize) -> Arc<Pending> {
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 ///
-/// Fewer on a PC with less memory ([`default_workers_for`]), and more
-/// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
+/// The extra workers leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
@@ -2070,17 +2088,16 @@ fn total_ram_gib() -> Option<u64> {
     }
 }
 
-/// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
+/// During play, use a quarter of the logical processors, from one to four,
+/// capped by installed RAM. Concurrent D3D12 driver compiles have used
+/// roughly 400–600 MB of working set per worker.
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
+    (logical / 4).clamp(1, 4).min(memory_cap(ram_gib))
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -2097,11 +2114,10 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
+/// ([`holding_input`]): half the logical processors, from one to eight,
+/// capped by installed RAM. The workers run below normal priority by default.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    (logical / 2).clamp(1, 8).min(memory_cap(ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2127,18 +2143,46 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Gives successful spawns consecutive slots so the first worker stays
+/// after the menu hold, even if an earlier spawn failed.
+fn spawn_workers(attempts: usize, mut spawn: impl FnMut(usize) -> bool) -> bool {
+    let mut started = 0;
+    for _ in 0..attempts {
+        if spawn(started) {
+            started += 1;
+        }
+    }
+    started != 0
+}
+
+/// Counts a worker from thread entry through retirement or unwind.
+struct LiveWorker<'a>(&'a AtomicU64);
+
+impl<'a> LiveWorker<'a> {
+    fn new(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for LiveWorker<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
         let (steady, while_held) = worker_count();
-        for i in 0..while_held {
+        spawn_workers(while_held, |i| {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    let _live = LiveWorker::new(&WORKERS);
                     register_worker(i);
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
@@ -2149,13 +2193,8 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let Some(p) = QUEUE.next(QUEUE.lock(), i, steady) else { return };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2193,12 +2232,11 @@ fn workers() -> bool {
                 });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
+                false
             } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
-                running = true;
+                true
             }
-        }
-        running
+        })
     })
 }
 
@@ -2735,22 +2773,13 @@ mod tests {
     }
 
     #[test]
-    fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 6);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
-        // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 24);
-        // Never fewer than 2, and memory never raises the count.
-        assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+    fn automatic_workers_use_the_steady_processor_share() {
+        assert_eq!(default_workers_for(1, Some(7)), 1);
+        assert_eq!(default_workers_for(4, Some(127)), 1);
+        assert_eq!(default_workers_for(12, Some(31)), 3);
+        assert_eq!(default_workers_for(24, Some(31)), 4);
+        assert_eq!(default_workers_for(128, Some(15)), 4);
+        assert_eq!(default_workers_for(128, None), 4);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -2858,22 +2887,127 @@ mod tests {
     }
 
     #[test]
-    fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
-        assert_eq!(hold_workers_for(1, None), 2);
-        for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
-            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
+    fn automatic_workers_use_the_menu_share_and_retire_the_extra_after_the_hold() {
+        for (logical, ram, expected) in [
+            (1, None, 1),
+            (4, Some(7), 2),
+            (12, Some(31), 6),
+            (12, Some(15), 4),
+            (64, Some(23), 6),
+            (64, Some(255), 8),
+            (64, None, 8),
+        ] {
+            let steady = default_workers_for(logical, ram);
+            let held = hold_workers_for(logical, ram);
+            assert_eq!(held, expected, "{logical} {ram:?}");
+            assert!(held >= steady, "{logical} {ram:?}");
+            for index in 0..held {
+                assert!(!leaves(index, steady, true));
+                assert_eq!(leaves(index, steady, false), index >= steady);
+            }
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+    }
+
+    fn release_hold_while_worker_waits(work: &WorkQueue, gameplay: Option<&Arc<Pending>>) {
+        use std::sync::mpsc;
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let (waiting, slept) = mpsc::sync_channel(1);
+        let (retired, exited) = mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let queue = work.lock();
+                // Release cannot take the lock until the worker enters the wait.
+                waiting.send(()).unwrap();
+                retired.send(work.next(queue, 1, 1).is_none()).unwrap();
+            });
+            let slept = slept.recv_timeout(TIMEOUT);
+            {
+                let mut queue = work.lock();
+                work.release_hold(&queue);
+                if let Some(gameplay) = gameplay {
+                    // Put work behind the release but before the worker can reacquire the lock.
+                    assert_eq!(queue.push(gameplay, QUEUED), Some(true));
+                }
+            }
+            let exited = exited.recv_timeout(TIMEOUT);
+            if exited.is_err() {
+                // Let a broken worker return so the test can join it.
+                work.lock().push(&pending("compute", "rescue"), QUEUED);
+                work.available.notify_all();
+            }
+            slept.expect("warmup worker reached the wait");
+            assert_eq!(exited, Ok(true), "warmup worker should retire on release");
+        });
+    }
+
+    #[test]
+    fn hold_release_wakes_a_sleeping_warmup_worker() {
+        release_hold_while_worker_waits(&WorkQueue::new(true), None);
+    }
+
+    #[test]
+    fn hold_release_leaves_new_work_for_steady_workers() {
+        let work = WorkQueue::new(true);
+        let gameplay = pending("compute", "gameplay");
+        release_hold_while_worker_waits(&work, Some(&gameplay));
+        assert_eq!(gameplay.queue_state.load(Ordering::Relaxed), QUEUED);
+        let taken = work.next(work.lock(), 0, 1).unwrap();
+        assert!(Arc::ptr_eq(&taken, &gameplay));
+        assert_eq!(gameplay.maker.load(Ordering::Acquire), worker_id(0));
+    }
+
+    #[test]
+    fn retiring_a_warmup_worker_clears_its_last_compile() {
+        let work = WorkQueue::new(true);
+        let warmup = pending("compute", "warmup");
+        work.lock().push(&warmup, QUEUED);
+        let taken = work.next(work.lock(), 1, 1).unwrap();
+        assert!(Arc::ptr_eq(&taken, &warmup));
+        assert_eq!(work.lock().compiling.len(), 1);
+        drop(Making::new(&warmup.maker, worker_id(1)));
+
+        work.release_hold(&work.lock());
+        assert!(work.next(work.lock(), 1, 1).is_none());
+        assert!(work.lock().compiling.is_empty(), "retirement clears the last compile");
+    }
+
+    #[test]
+    fn worker_slots_are_consecutive_and_keep_a_steady_worker_when_spawns_fail() {
+        let steady = default_workers_for(4, None);
+        assert_eq!(hold_workers_for(4, None), 2);
+        for (steady, outcomes) in [
+            (steady, [false, true].as_slice()),
+            (2, [true, false, true, true].as_slice()),
+            (steady, [false, false].as_slice()),
+            (steady, [true, true].as_slice()),
+        ] {
+            let mut attempted = 0;
+            let mut started = Vec::new();
+            let count = AtomicU64::new(0);
+            let mut steady_workers = Vec::new();
+            let running = spawn_workers(outcomes.len(), |index| {
+                let success = outcomes[attempted];
+                attempted += 1;
+                if success {
+                    started.push(index);
+                    let live = LiveWorker::new(&count);
+                    assert_eq!(count.load(Ordering::Relaxed), steady_workers.len() as u64 + 1);
+                    if !leaves(index, steady, false) {
+                        steady_workers.push(live);
+                    }
+                }
+                success
+            });
+            assert_eq!(attempted, outcomes.len());
+            assert_eq!(running, outcomes.contains(&true));
+            assert!(started.iter().copied().eq(0..started.len()), "{outcomes:?}: {started:?}");
+            let remaining = started.iter().filter(|&&index| !leaves(index, steady, false)).count();
+            assert_eq!(remaining, started.len().min(steady));
+            assert_eq!(count.load(Ordering::Relaxed), remaining as u64);
+            drop(steady_workers);
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[test]
