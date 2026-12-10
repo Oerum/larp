@@ -574,10 +574,10 @@ pub(crate) fn send(host: &crate::host::Host) {
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        host.tiles_send(true, || update(host, &mut unmaps));
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        host.tiles_send(false, || update(host, &mut maps));
     }
     if geometry {
         host.geometry_tiles_sent();
@@ -588,8 +588,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+/// Enqueues one mapping update per buffer and heap (per buffer for unmaps).
+fn update(host: &crate::host::Host, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
@@ -606,7 +606,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         let n = group.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
-        unsafe {
+        host.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
             queue.UpdateTileMappings(
                 &group[0].resource,
                 n,
@@ -619,7 +619,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 Some(counts.as_ptr()),
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
-        }
+        });
     }
 }
 
