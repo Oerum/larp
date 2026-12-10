@@ -2014,11 +2014,10 @@ fn next(worker: usize) -> Arc<Pending> {
     }
 }
 
-/// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24. A worker is busy for the whole of a compile (the
-/// driver's compiler runs on the calling thread), and the whole set is
-/// made while the title stands at its menu ([`holding_input`]), where it
-/// has little to do itself. On a 32-thread PC (16 cores) the
+/// How many workers make pipelines during play ([`default_workers_for`])
+/// and while the title is held at its menu ([`hold_workers_for`]). A worker
+/// runs the driver's compiler on its own thread for the whole compile.
+/// On a 32-thread PC (16 cores) the
 /// driver's compiles run side by side, at a cost each: the 176 compute
 /// pipelines over 0.2 s that one run made one or two at a time took 344 s
 /// there, 427 s with eight in flight (1.24 times as long each)
@@ -2027,9 +2026,7 @@ fn next(worker: usize) -> Arc<Pending> {
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 ///
-/// Fewer on a PC with less memory ([`default_workers_for`]), and more
-/// while the title is held at its menu ([`hold_workers_for`]): the second
-/// count, of which those past the first leave when the hold ends.
+/// The extra workers leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
@@ -2070,17 +2067,16 @@ fn total_ram_gib() -> Option<u64> {
     }
 }
 
-/// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
+/// During play, use a quarter of the logical processors, from one to four,
+/// capped by installed RAM. Concurrent D3D12 driver compiles have used
+/// roughly 400–600 MB of working set per worker.
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
+    (logical / 4).clamp(1, 4).min(memory_cap(ram_gib))
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -2097,11 +2093,10 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
+/// ([`holding_input`]): half the logical processors, from one to eight,
+/// capped by installed RAM. The workers run below normal priority by default.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    (logical / 2).clamp(1, 8).min(memory_cap(ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2127,13 +2122,24 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Gives successful spawns consecutive slots so the first worker stays
+/// after the menu hold, even if an earlier spawn failed.
+fn spawn_workers(attempts: usize, mut spawn: impl FnMut(usize) -> bool) -> bool {
+    let mut started = 0;
+    for _ in 0..attempts {
+        if spawn(started) {
+            started += 1;
+        }
+    }
+    started != 0
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
         let (steady, while_held) = worker_count();
-        for i in 0..while_held {
+        spawn_workers(while_held, |i| {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
@@ -2193,12 +2199,12 @@ fn workers() -> bool {
                 });
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
+                false
             } else {
                 WORKERS.fetch_add(1, Ordering::Relaxed);
-                running = true;
+                true
             }
-        }
-        running
+        })
     })
 }
 
@@ -2735,22 +2741,13 @@ mod tests {
     }
 
     #[test]
-    fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 6);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
-        // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 24);
-        // Never fewer than 2, and memory never raises the count.
-        assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+    fn automatic_workers_use_the_steady_processor_share() {
+        assert_eq!(default_workers_for(1, Some(7)), 1);
+        assert_eq!(default_workers_for(4, Some(127)), 1);
+        assert_eq!(default_workers_for(12, Some(31)), 3);
+        assert_eq!(default_workers_for(24, Some(31)), 4);
+        assert_eq!(default_workers_for(128, Some(15)), 4);
+        assert_eq!(default_workers_for(128, None), 4);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -2858,22 +2855,53 @@ mod tests {
     }
 
     #[test]
-    fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
-        assert_eq!(hold_workers_for(1, None), 2);
-        for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
-            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
+    fn automatic_workers_use_the_menu_share_and_retire_the_extra_after_the_hold() {
+        for (logical, ram, expected) in [
+            (1, None, 1),
+            (4, Some(7), 2),
+            (12, Some(31), 6),
+            (12, Some(15), 4),
+            (64, Some(23), 6),
+            (64, Some(255), 8),
+            (64, None, 8),
+        ] {
+            let steady = default_workers_for(logical, ram);
+            let held = hold_workers_for(logical, ram);
+            assert_eq!(held, expected, "{logical} {ram:?}");
+            assert!(held >= steady, "{logical} {ram:?}");
+            for index in 0..held {
+                assert!(!leaves(index, steady, true));
+                assert_eq!(leaves(index, steady, false), index >= steady);
+            }
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
-        assert!(!leaves(8, 9, false));
-        assert!(!leaves(9, 9, true));
-        assert!(leaves(9, 9, false));
-        assert!(leaves(11, 9, false));
+    }
+
+    #[test]
+    fn worker_slots_are_consecutive_and_keep_a_steady_worker_when_spawns_fail() {
+        let steady = default_workers_for(4, None);
+        assert_eq!(hold_workers_for(4, None), 2);
+        for (steady, outcomes) in [
+            (steady, [false, true].as_slice()),
+            (2, [true, false, true, true].as_slice()),
+            (steady, [false, false].as_slice()),
+            (steady, [true, true].as_slice()),
+        ] {
+            let mut attempted = 0;
+            let mut started = Vec::new();
+            let running = spawn_workers(outcomes.len(), |index| {
+                let success = outcomes[attempted];
+                attempted += 1;
+                if success {
+                    started.push(index);
+                }
+                success
+            });
+            assert_eq!(attempted, outcomes.len());
+            assert_eq!(running, outcomes.contains(&true));
+            assert!(started.iter().copied().eq(0..started.len()), "{outcomes:?}: {started:?}");
+            let remaining = started.iter().filter(|&&index| !leaves(index, steady, false)).count();
+            assert_eq!(remaining, started.len().min(steady));
+        }
     }
 
     #[test]
