@@ -32,7 +32,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -290,7 +290,7 @@ impl Pending {
         if keep_resident {
             return false;
         }
-        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue = QUEUE.lock();
         if self.asked.load(Ordering::Relaxed) != u64::MAX {
             return false;
         }
@@ -1134,7 +1134,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock();
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
         queue.requested.push_front(p.clone());
@@ -1161,7 +1161,7 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let _queue = QUEUE.lock();
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
         return false;
@@ -1188,7 +1188,7 @@ fn make_here(p: &Pending) {
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
 static MADE_HERE: AtomicU64 = AtomicU64::new(0);
 /// Title threads making a pipeline now ([`make_here`]), workers making one
-/// now, and workers started ([`workers`]).
+/// now, and live workers ([`workers`]).
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
@@ -1356,7 +1356,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && !p.computes()
         && in_world_load(
             PHASES_HOOKED.load(Ordering::Relaxed),
-            HOLD.load(Ordering::Relaxed),
+            holding_input(),
             PHASES_DONE.load(Ordering::Relaxed),
             HOLD_ENDED_MS.load(Ordering::Relaxed),
             crate::host::now_ms(),
@@ -1449,10 +1449,11 @@ const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
 /// The menu's hold ended: opens the world-load window ([`in_world_load`]).
 /// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
-fn note_hold_ended() {
+fn end_hold() {
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
+    QUEUE.release_hold(&QUEUE.lock());
 }
 
 /// Called when the detour of the title's render-phase build is placed.
@@ -1482,7 +1483,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    QUEUE.holding.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -1578,9 +1579,6 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title is kept at its menu ([`holding_input`]).
-static HOLD: AtomicBool = AtomicBool::new(false);
-
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
 /// with the listed pipelines queued. The title's menu shows and its world
@@ -1591,7 +1589,7 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    QUEUE.holding.load(Ordering::Relaxed)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -1693,12 +1691,11 @@ fn progress() {
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
-            let hold = HOLD.load(Ordering::Relaxed);
+            let hold = holding_input();
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
+                    end_hold();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1732,7 +1729,7 @@ fn progress() {
                         preload_done(made);
                     }
                 }
-                if !HOLD.load(Ordering::Relaxed) {
+                if !holding_input() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
@@ -1752,8 +1749,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        end_hold();
     }
 }
 
@@ -1976,8 +1972,43 @@ impl Queue {
         self.queued.remove(at)
     }
 }
-static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static AVAILABLE: Condvar = Condvar::new();
+struct WorkQueue {
+    pending: Mutex<Queue>,
+    available: Condvar,
+    /// Set before starting workers. Cleared under the queue lock.
+    holding: AtomicBool,
+}
+
+impl WorkQueue {
+    const fn new(holding: bool) -> Self {
+        Self { pending: Mutex::new(Queue::new()), available: Condvar::new(), holding: AtomicBool::new(holding) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn release_hold(&self, _queue: &MutexGuard<'_, Queue>) {
+        // Order release and wakeup with every worker's claim or wait.
+        self.holding.store(false, Ordering::Relaxed);
+        self.available.notify_all();
+    }
+
+    fn next(&self, mut queue: MutexGuard<'_, Queue>, worker: usize, steady: usize) -> Option<Arc<Pending>> {
+        loop {
+            if leaves(worker, steady, self.holding.load(Ordering::Relaxed)) {
+                queue.done(worker);
+                return None;
+            }
+            if let Some(p) = queue.pop(worker) {
+                return Some(p);
+            }
+            queue = self.available.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+static QUEUE: WorkQueue = WorkQueue::new(false);
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1993,24 +2024,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = QUEUE.lock();
     if let Some(new) = queue.push(p, priority) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
-    }
-}
-
-fn next(worker: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
-        }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        QUEUE.available.notify_one();
     }
 }
 
@@ -2134,6 +2155,22 @@ fn spawn_workers(attempts: usize, mut spawn: impl FnMut(usize) -> bool) -> bool 
     started != 0
 }
 
+/// Counts a worker from thread entry through retirement or unwind.
+struct LiveWorker<'a>(&'a AtomicU64);
+
+impl<'a> LiveWorker<'a> {
+    fn new(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for LiveWorker<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -2145,6 +2182,7 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    let _live = LiveWorker::new(&WORKERS);
                     register_worker(i);
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
@@ -2155,13 +2193,8 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let Some(p) = QUEUE.next(QUEUE.lock(), i, steady) else { return };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2201,7 +2234,6 @@ fn workers() -> bool {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
                 false
             } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
                 true
             }
         })
@@ -2876,6 +2908,70 @@ mod tests {
         }
     }
 
+    fn release_hold_while_worker_waits(work: &WorkQueue, gameplay: Option<&Arc<Pending>>) {
+        use std::sync::mpsc;
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let (waiting, slept) = mpsc::sync_channel(1);
+        let (retired, exited) = mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let queue = work.lock();
+                // Release cannot take the lock until the worker enters the wait.
+                waiting.send(()).unwrap();
+                retired.send(work.next(queue, 1, 1).is_none()).unwrap();
+            });
+            let slept = slept.recv_timeout(TIMEOUT);
+            {
+                let mut queue = work.lock();
+                work.release_hold(&queue);
+                if let Some(gameplay) = gameplay {
+                    // Put work behind the release but before the worker can reacquire the lock.
+                    assert_eq!(queue.push(gameplay, QUEUED), Some(true));
+                }
+            }
+            let exited = exited.recv_timeout(TIMEOUT);
+            if exited.is_err() {
+                // Let a broken worker return so the test can join it.
+                work.lock().push(&pending("compute", "rescue"), QUEUED);
+                work.available.notify_all();
+            }
+            slept.expect("warmup worker reached the wait");
+            assert_eq!(exited, Ok(true), "warmup worker should retire on release");
+        });
+    }
+
+    #[test]
+    fn hold_release_wakes_a_sleeping_warmup_worker() {
+        release_hold_while_worker_waits(&WorkQueue::new(true), None);
+    }
+
+    #[test]
+    fn hold_release_leaves_new_work_for_steady_workers() {
+        let work = WorkQueue::new(true);
+        let gameplay = pending("compute", "gameplay");
+        release_hold_while_worker_waits(&work, Some(&gameplay));
+        assert_eq!(gameplay.queue_state.load(Ordering::Relaxed), QUEUED);
+        let taken = work.next(work.lock(), 0, 1).unwrap();
+        assert!(Arc::ptr_eq(&taken, &gameplay));
+        assert_eq!(gameplay.maker.load(Ordering::Acquire), worker_id(0));
+    }
+
+    #[test]
+    fn retiring_a_warmup_worker_clears_its_last_compile() {
+        let work = WorkQueue::new(true);
+        let warmup = pending("compute", "warmup");
+        work.lock().push(&warmup, QUEUED);
+        let taken = work.next(work.lock(), 1, 1).unwrap();
+        assert!(Arc::ptr_eq(&taken, &warmup));
+        assert_eq!(work.lock().compiling.len(), 1);
+        drop(Making::new(&warmup.maker, worker_id(1)));
+
+        work.release_hold(&work.lock());
+        assert!(work.next(work.lock(), 1, 1).is_none());
+        assert!(work.lock().compiling.is_empty(), "retirement clears the last compile");
+    }
+
     #[test]
     fn worker_slots_are_consecutive_and_keep_a_steady_worker_when_spawns_fail() {
         let steady = default_workers_for(4, None);
@@ -2888,11 +2984,18 @@ mod tests {
         ] {
             let mut attempted = 0;
             let mut started = Vec::new();
+            let count = AtomicU64::new(0);
+            let mut steady_workers = Vec::new();
             let running = spawn_workers(outcomes.len(), |index| {
                 let success = outcomes[attempted];
                 attempted += 1;
                 if success {
                     started.push(index);
+                    let live = LiveWorker::new(&count);
+                    assert_eq!(count.load(Ordering::Relaxed), steady_workers.len() as u64 + 1);
+                    if !leaves(index, steady, false) {
+                        steady_workers.push(live);
+                    }
                 }
                 success
             });
@@ -2901,6 +3004,9 @@ mod tests {
             assert!(started.iter().copied().eq(0..started.len()), "{outcomes:?}: {started:?}");
             let remaining = started.iter().filter(|&&index| !leaves(index, steady, false)).count();
             assert_eq!(remaining, started.len().min(steady));
+            assert_eq!(count.load(Ordering::Relaxed), remaining as u64);
+            drop(steady_workers);
+            assert_eq!(count.load(Ordering::Relaxed), 0);
         }
     }
 
