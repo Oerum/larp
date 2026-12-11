@@ -14,7 +14,7 @@ pub fn defines(diagnostics: bool) -> Vec<&'static str> {
 
 /// What the stamp file beside the outputs holds for `defines`.
 pub fn stamp(defines: &[&str]) -> String {
-    defines.join("\n")
+    format!("rt-counts-variants\n{}", defines.join("\n"))
 }
 
 /// Whether outputs whose stamp file says `previous` (none when there is no stamp or it cannot

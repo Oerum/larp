@@ -50,20 +50,44 @@ pub fn mfg_loaded() -> bool {
 }
 
 /// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1`/`true`/`on` (the
-/// environment's, or the settings menu's start option) or
-/// `LARP_MFG_UNLOCKER_DLL`.
+/// environment's, or the settings menu's start option),
+/// `LARP_MFG_UNLOCKER_DLL`, or the unlocker itself in larp's folder
+/// ([`mfg_installed`]).
 fn mfg_asked() -> bool {
-    std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || larp_hle::mfg::enabled()
+    larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some()
+        || larp_hle::mfg::enabled()
+        || mfg_installed().is_some()
+}
+
+/// MFG Unlocker in larp's own folder (`bin\mfg`, `mfg`, or as `winmm.dll`
+/// beside `larp.exe`), known by its version resource
+/// (`fgtools::identify`), when nobody asked for it or against it. It is
+/// then used as if `LARP_MFG_UNLOCKER=1` were set: a `winmm.dll` beside
+/// `larp.exe` is loaded in any case ([`load_winmm`]), and an unlocker
+/// loaded without the Streamline backend refuses DLSS frame generation
+/// (`0xBAD00001`) and holds the menu at 2x. `LARP_MFG_UNLOCKER=0` (or
+/// `false`, `off`, `no`) keeps this out.
+fn mfg_installed() -> Option<PathBuf> {
+    let found = crate::fgtools::found().unlocker.clone();
+    installed_unlocker(
+        found,
+        larp_hle::mfg::explicitly_off(),
+        larp_hle::mfg::enabled() || larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some(),
+    )
+}
+
+/// [`mfg_installed`]'s rule: the unlocker `found` in larp's folder, unless
+/// the user said off (`off`), or asked for an unlocker themselves (`asked`:
+/// the search of [`mfg_candidates`] is theirs then, as before).
+fn installed_unlocker(found: Option<PathBuf>, off: bool, asked: bool) -> Option<PathBuf> {
+    found.filter(|_| !off && !asked)
 }
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
 /// `mfg` folders, falling back to a `winmm.dll` proxy beside `larp.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
-    if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(explicit) = larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL") {
         return vec![explicit];
     }
     let mut dirs = Vec::new();
@@ -185,8 +209,16 @@ pub fn load_mfg() {
     if !mfg_asked() {
         return;
     }
-    let explicit_dll = std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
-    let searched = mfg_candidates();
+    let explicit_dll = larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some();
+    let installed = mfg_installed();
+    if let Some(dll) = &installed {
+        tracing::info!(
+            path = %dll.display(),
+            "MFG Unlocker found in larp's folder: used as with LARP_MFG_UNLOCKER=1 (LARP_MFG_UNLOCKER=0 keeps it out)"
+        );
+    }
+    // Found without being asked for: that file alone, not another install's.
+    let searched = installed.map_or_else(mfg_candidates, |dll| vec![dll]);
     let dll = searched.iter().find(|p| p.is_file()).cloned();
     let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
     let arch = larp_hle::mfg::arch();
@@ -259,6 +291,46 @@ pub fn load_mfg() {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
             eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
         }
+    }
+}
+
+/// OptiScaler beside `larp.exe`, and an unlocker on a card it does not start
+/// on by itself: what `fgtools::plan` says is logged, the Streamline backend
+/// picked where OptiScaler answers for DLSS-G, and the menu's frame
+/// generation status given OptiScaler's sentence. Call after [`load_mfg`]
+/// and before the host device is made. Without OptiScaler and without an
+/// external unlocker nothing is done.
+fn note_fg_tools() {
+    let found = crate::fgtools::found();
+    let unlocker = larp_hle::mfg::external_loaded();
+    if found.optiscaler.is_none() && !unlocker {
+        return;
+    }
+    if let Some((dll, ini)) = &found.optiscaler {
+        tracing::info!(path = %dll.display(), ini = ini.is_some(), "OptiScaler found beside larp.exe (not part of larp; docs/frame-generation.md)");
+    }
+    let backend = std::env::var("LARP_FG_BACKEND").ok().filter(|v| !v.trim().is_empty());
+    let streamline = larp_hle::slfg::find_runtime();
+    let plan = crate::fgtools::plan(
+        found.optiscaler.as_ref().map(|(_, ini)| ini.as_ref()),
+        crate::fgtools::Run {
+            unlocker,
+            arch: larp_hle::mfg::arch(),
+            backend: backend.as_deref(),
+            streamline: streamline.as_ref().map(|_| ()),
+        },
+    );
+    for (level, line) in &plan.lines {
+        match level {
+            crate::fgtools::Level::Info => tracing::info!("{line}"),
+            crate::fgtools::Level::Warn => tracing::warn!("{line}"),
+        }
+    }
+    if plan.streamline {
+        larp_hle::slfg::prefer();
+    }
+    if let Some(note) = plan.note {
+        larp_hle::mfg::set_optiscaler(note);
     }
 }
 
@@ -424,9 +496,17 @@ pub fn load_mods() {
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
     load_mfg();
+    note_fg_tools();
     load_winmm(host.shown_as());
     load_mods();
     drop(host);
+}
+
+/// Whether `path` lives under the system directory `system`. An empty
+/// `system` (e.g. `GetSystemDirectoryW` failed) is unknown, so nothing
+/// is classified as a system path.
+fn is_system_path(path: &str, system: &str) -> bool {
+    !system.is_empty() && path.to_ascii_lowercase().starts_with(&system.to_ascii_lowercase())
 }
 
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
@@ -484,8 +564,8 @@ fn load_winmm(host_name: Option<&str>) {
     let mut system = [0u16; 260];
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
-    let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
-    let is_system = path.to_ascii_lowercase().starts_with(&system);
+    let system = String::from_utf16_lossy(&system[..n as usize]);
+    let is_system = is_system_path(&path, &system);
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
@@ -496,7 +576,7 @@ fn load_winmm(host_name: Option<&str>) {
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
     if !is_system && !mfg_asked() {
         tracing::info!(
-            "if this winmm.dll is MFG Unlocker, enable F10 -> Start -> MFG Unlocker (or LARP_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
+            "if this winmm.dll is MFG Unlocker, enable F10 -> Frames -> MFG Unlocker, under Compatibility mods (or LARP_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
         );
     }
     if is_system && beside.is_some() {
@@ -759,6 +839,18 @@ mod fg_choice_tests {
         assert!(!lines[0].starts_with(' ') && lines[1..].iter().all(|l| l.starts_with("  ")), "{text}");
     }
 
+    /// The pack's `winmm.dll` dropped into `bin` with the menu's MFG
+    /// Unlocker option off: loaded by `load_winmm` all the same, and then
+    /// frame generation stood at 2x on the NGX path.
+    #[test]
+    fn an_unlocker_in_larps_folder_is_used_unless_said_off_or_asked_for_otherwise() {
+        let dll = || Some(PathBuf::from("winmm.dll"));
+        assert_eq!(installed_unlocker(dll(), false, false), dll());
+        assert_eq!(installed_unlocker(dll(), true, false), None, "LARP_MFG_UNLOCKER=0");
+        assert_eq!(installed_unlocker(dll(), false, true), None, "asked for: the usual search");
+        assert_eq!(installed_unlocker(None, false, false), None, "a stock folder");
+    }
+
     #[test]
     fn builtin_short_circuit_respects_explicit_dll_and_ampere_turing() {
         use larp_hle::mfg::Arch;
@@ -771,8 +863,25 @@ mod fg_choice_tests {
     }
 
     #[test]
+    fn is_system_path_classifies_the_system_dir_and_rejects_other_paths() {
+        assert!(is_system_path(
+            r"c:\windows\system32\winmm.dll",
+            r"c:\windows\system32"
+        ));
+        assert!(!is_system_path(
+            r"c:\games\larp\bin\winmm.dll",
+            r"c:\windows\system32"
+        ));
+    }
+
+    #[test]
+    fn an_empty_system_directory_classifies_nothing_as_a_system_path() {
+        assert!(!is_system_path(r"c:\games\larp\bin\winmm.dll", ""));
+    }
+
+    #[test]
     fn mfg_candidates_falls_back_to_winmm_beside_exe() {
-        if std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+        if larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some() {
             return;
         }
         let cands = mfg_candidates();

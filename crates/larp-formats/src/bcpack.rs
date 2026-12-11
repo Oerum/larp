@@ -123,16 +123,19 @@ pub struct Tables {
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
-    fn bytes<const N: usize>(&mut self) -> [u8; N] {
-        let (head, rest) = self.0.split_at(N);
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (head, rest) = self
+            .0
+            .split_first_chunk::<N>()
+            .ok_or(Error("table file ends early"))?;
         self.0 = rest;
-        head.try_into().unwrap_or([0; N])
+        Ok(*head)
     }
-    fn u8(&mut self) -> u8 {
-        self.bytes::<1>()[0]
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.bytes::<1>()?[0])
     }
-    fn u16(&mut self) -> u16 {
-        u16::from_le_bytes(self.bytes())
+    fn u16(&mut self) -> Result<u16, Error> {
+        Ok(u16::from_le_bytes(self.bytes()?))
     }
 }
 
@@ -172,7 +175,7 @@ impl Tables {
         let mut simd_recip = Box::new([0u32; MODELS * 16]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
-                *f = u32::from(r.u16());
+                *f = u32::from(r.u16()?);
             }
             // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
             let used = m / 16 + 2;
@@ -212,14 +215,14 @@ impl Tables {
                 }
             }
         }
-        let rank1_quad = pack_quad_table(&r.bytes());
-        let rank3a_pair = pack_pair_table(&r.bytes());
-        let rank3c_quad = pack_quad_table(&r.bytes());
-        let rank4_pair = pack_pair_table(&r.bytes());
-        let rank5_pair = pack_pair_table(&r.bytes());
+        let rank1_quad = pack_quad_table(&r.bytes()?);
+        let rank3a_pair = pack_pair_table(&r.bytes()?);
+        let rank3c_quad = pack_quad_table(&r.bytes()?);
+        let rank4_pair = pack_pair_table(&r.bytes()?);
+        let rank5_pair = pack_pair_table(&r.bytes()?);
         let mut ctrl7_meta = alloc_boxed_array::<Ctrl7Meta, 512>();
         for meta in ctrl7_meta.iter_mut() {
-            *meta = build_ctrl7_meta(r.u16());
+            *meta = build_ctrl7_meta(r.u16()?);
         }
         let mut entries = |ep: usize, ix: usize| {
             (0..DICTIONARY)
@@ -227,23 +230,23 @@ impl Tables {
                     let mut e = [0u8; 8];
                     let mut i = [0u8; 32];
                     for v in &mut e[..ep] {
-                        *v = r.u8();
+                        *v = r.u8()?;
                     }
                     for v in &mut i[..ix] {
-                        *v = r.u8();
+                        *v = r.u8()?;
                     }
-                    (e, i)
+                    Ok((e, i))
                 })
-                .collect::<Vec<_>>()
+                .collect::<Result<Vec<_>, Error>>()
         };
-        let bc1 = entries(6, 16)
+        let bc1 = entries(6, 16)?
             .iter()
             .map(|(e, i)| Bc1Entry {
                 ep: [e[0], e[1], e[2], e[3], e[4], e[5]],
                 ix: pack_ix2(i),
             })
             .collect();
-        let bc3 = entries(8, 32)
+        let bc3 = entries(8, 32)?
             .iter()
             .map(|(e, i)| Bc3Entry {
                 ep: *e,
@@ -251,14 +254,14 @@ impl Tables {
                 ix_c: pack_ix2(&i[16..]),
             })
             .collect();
-        let bc4 = entries(2, 16)
+        let bc4 = entries(2, 16)?
             .iter()
             .map(|(e, i)| Bc4Entry {
                 ep: [e[0], e[1]],
                 ix: pack_ix3(i),
             })
             .collect();
-        let bc5 = entries(4, 32)
+        let bc5 = entries(4, 32)?
             .iter()
             .map(|(e, i)| Bc5Entry {
                 ep: [e[0], e[1], e[2], e[3]],
@@ -269,32 +272,32 @@ impl Tables {
         let bc6 = (0..DICTIONARY)
             .map(|_| {
                 // The endpoint entry's mode byte plays no part in decoding.
-                r.u8();
+                r.u8()?;
                 let mut ep = Bc6Ep::default();
                 for v in ep.e.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc6Ix {
-                    mode: r.u8(),
+                    mode: r.u8()?,
                     ..Default::default()
                 };
                 for v in &mut ix.ix {
-                    *v = r.u16() as i16;
+                    *v = r.u16()? as i16;
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         let bc7 = (0..DICTIONARY)
             .map(|_| {
                 let mut ep = Bc7Ep {
-                    ctrl: r.u16(),
+                    ctrl: r.u16()?,
                     ..Default::default()
                 };
                 for v in ep.rows.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc7Ix {
-                    bits: [r.u8(), r.u8()],
+                    bits: [r.u8()?, r.u8()?],
                     ..Default::default()
                 };
                 // The 32 index slots follow the widths. The first word holds
@@ -306,18 +309,18 @@ impl Tables {
                 // word spills into set 1, which no entry uses (0 bits).
                 if old_bc7 {
                     // The reading before the fix: skip the word, 31 indices.
-                    r.u16();
+                    r.u16()?;
                     for v in &mut ix.ix.as_flattened_mut()[..31] {
-                        *v = r.u16() as i16;
+                        *v = r.u16()? as i16;
                     }
                 } else {
                     for v in ix.ix.as_flattened_mut() {
-                        *v = r.u16() as i16;
+                        *v = r.u16()? as i16;
                     }
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(Tables {
             freq,
             start,
@@ -407,10 +410,9 @@ fn decode_impl(
                 3 => rebuild_bc3(&records, dst, t),
                 4 => rebuild_bc4(&records, dst, t),
                 5 => rebuild_bc5(&records, dst, t),
-                6 => return rebuild_bc6(&records, dst, t),
-                _ => return rebuild_bc7(&records, dst, t),
+                6 => rebuild_bc6(&records, dst, t),
+                _ => rebuild_bc7(&records, dst, t),
             }
-            Ok(())
         })();
         if records.capacity() > MAX_RETAINED_RECORDS {
             records.clear();
@@ -1384,13 +1386,13 @@ fn pick<'a, T>(
     history: &'a [T; HISTORY],
     dictionary: &'a [T],
     zero: &'a T,
-) -> &'a T {
+) -> Option<&'a T> {
     if r == 0 {
-        zero
+        Some(zero)
     } else if r <= i {
-        &history[(i - r) & (HISTORY - 1)]
+        Some(&history[(i - r) & (HISTORY - 1)])
     } else {
-        &dictionary[r - i - 1]
+        dictionary.get(r - i - 1)
     }
 }
 
@@ -1466,7 +1468,7 @@ fn write_bc4_alpha(e0: u8, e1: u8, ix: u64, out: &mut [u8]) {
     out[..8].copy_from_slice(&block.to_le_bytes());
 }
 
-fn rebuild_bc1(records: &[u8], dst: &mut [u8], t: &Tables) {
+fn rebuild_bc1(records: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let mut history = [Bc1Entry::default(); HISTORY];
     let zero = Bc1Entry::default();
     for (i, (s, out)) in records
@@ -1475,8 +1477,8 @@ fn rebuild_bc1(records: &[u8], dst: &mut [u8], t: &Tables) {
         .enumerate()
     {
         let (ep_ref, ix_ref) = references_unpaired(s);
-        let er = &pick(i, ep_ref, &history, &t.bc1, &zero).ep;
-        let ir = pick(i, ix_ref, &history, &t.bc1, &zero).ix;
+        let er = &pick(i, ep_ref, &history, &t.bc1, &zero).ok_or(Error("endpoint reference past the dictionary"))?.ep;
+        let ir = pick(i, ix_ref, &history, &t.bc1, &zero).ok_or(Error("index reference past the dictionary"))?.ix;
         let ep = [
             er[0].wrapping_add(zz_u8(s[2])) & 0x1f,
             er[1].wrapping_add(zz_u8(s[3])) & 0x3f,
@@ -1489,9 +1491,10 @@ fn rebuild_bc1(records: &[u8], dst: &mut [u8], t: &Tables) {
         history[i & (HISTORY - 1)] = Bc1Entry { ep, ix };
         write_bc1_color(&ep, ix, out);
     }
+    Ok(())
 }
 
-fn rebuild_bc3(records: &[u8], dst: &mut [u8], t: &Tables) {
+fn rebuild_bc3(records: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let mut history = [Bc3Entry::default(); HISTORY];
     let zero = Bc3Entry::default();
     for (i, (s, out)) in records
@@ -1500,8 +1503,8 @@ fn rebuild_bc3(records: &[u8], dst: &mut [u8], t: &Tables) {
         .enumerate()
     {
         let (ep_ref, ix_ref) = references_paired(s);
-        let er = &pick(i, ep_ref, &history, &t.bc3, &zero).ep;
-        let ir = pick(i, ix_ref, &history, &t.bc3, &zero);
+        let er = &pick(i, ep_ref, &history, &t.bc3, &zero).ok_or(Error("endpoint reference past the dictionary"))?.ep;
+        let ir = pick(i, ix_ref, &history, &t.bc3, &zero).ok_or(Error("index reference past the dictionary"))?;
         // Colour lanes carry each channel's two endpoints together.
         let ep = [
             er[0].wrapping_add(zz_u8(s[14])) & 0x1f,
@@ -1519,9 +1522,10 @@ fn rebuild_bc3(records: &[u8], dst: &mut [u8], t: &Tables) {
         write_bc4_alpha(ep[6], ep[7], ix_a, &mut out[..8]);
         write_bc1_color(&ep[..6], ix_c, &mut out[8..]);
     }
+    Ok(())
 }
 
-fn rebuild_bc4(records: &[u8], dst: &mut [u8], t: &Tables) {
+fn rebuild_bc4(records: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let mut history = [Bc4Entry::default(); HISTORY];
     let zero = Bc4Entry::default();
     for (i, (s, out)) in records
@@ -1530,8 +1534,8 @@ fn rebuild_bc4(records: &[u8], dst: &mut [u8], t: &Tables) {
         .enumerate()
     {
         let (ep_ref, ix_ref) = references_unpaired(s);
-        let er = &pick(i, ep_ref, &history, &t.bc4, &zero).ep;
-        let ir = pick(i, ix_ref, &history, &t.bc4, &zero).ix;
+        let er = &pick(i, ep_ref, &history, &t.bc4, &zero).ok_or(Error("endpoint reference past the dictionary"))?.ep;
+        let ir = pick(i, ix_ref, &history, &t.bc4, &zero).ok_or(Error("index reference past the dictionary"))?.ix;
         let ep = [
             er[0].wrapping_add(zz_u8(s[2])),
             er[1].wrapping_add(zz_u8(s[3])),
@@ -1540,9 +1544,10 @@ fn rebuild_bc4(records: &[u8], dst: &mut [u8], t: &Tables) {
         history[i & (HISTORY - 1)] = Bc4Entry { ep, ix };
         write_bc4_alpha(ep[0], ep[1], ix, out);
     }
+    Ok(())
 }
 
-fn rebuild_bc5(records: &[u8], dst: &mut [u8], t: &Tables) {
+fn rebuild_bc5(records: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
     let mut history = [Bc5Entry::default(); HISTORY];
     let zero = Bc5Entry::default();
     for (i, (s, out)) in records
@@ -1551,8 +1556,8 @@ fn rebuild_bc5(records: &[u8], dst: &mut [u8], t: &Tables) {
         .enumerate()
     {
         let (ep_ref, ix_ref) = references_paired(s);
-        let er = &pick(i, ep_ref, &history, &t.bc5, &zero).ep;
-        let ir = pick(i, ix_ref, &history, &t.bc5, &zero);
+        let er = &pick(i, ep_ref, &history, &t.bc5, &zero).ok_or(Error("endpoint reference past the dictionary"))?.ep;
+        let ir = pick(i, ix_ref, &history, &t.bc5, &zero).ok_or(Error("index reference past the dictionary"))?;
         let ep = [
             er[0].wrapping_add(zz_u8(s[4])),
             er[1].wrapping_add(zz_u8(s[5])),
@@ -1565,6 +1570,7 @@ fn rebuild_bc5(records: &[u8], dst: &mut [u8], t: &Tables) {
         write_bc4_alpha(ep[0], ep[1], ix0, &mut out[..8]);
         write_bc4_alpha(ep[2], ep[3], ix1, &mut out[8..]);
     }
+    Ok(())
 }
 
 /// Little-endian bit writer for one 128-bit block, in two words. Bits past
@@ -1734,7 +1740,7 @@ fn rebuild_bc7_with(
         let subsets = usize::from(meta.subsets);
         let prec = meta.prec;
         let columns = usize::from(meta.columns);
-        let r = &pick(i, ep_ref, history, dict, &zero).0;
+        let r = &pick(i, ep_ref, history, dict, &zero).ok_or(Error("endpoint reference past the dictionary"))?.0;
         let mut ep = Bc7Ep {
             ctrl: meta.ctrl,
             rows: [[0; 8]; 3],
@@ -1775,7 +1781,7 @@ fn rebuild_bc7_with(
             }
         }
         let bits = meta.idx_bits;
-        let rx = &pick(i, ix_ref, history, dict, &zero).1;
+        let rx = &pick(i, ix_ref, history, dict, &zero).ok_or(Error("index reference past the dictionary"))?.1;
         let mut ix = Bc7Ix {
             bits,
             ix: [[0; 16]; 2],
@@ -2047,7 +2053,7 @@ fn rebuild_bc6_with(
         let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
         let e0 = [wide(s[4], s[5]), wide(s[6], s[7]), wide(s[8], s[9])].map(z);
         let e1 = [wide(s[10], s[11]), wide(s[12], s[13]), wide(s[14], s[15])].map(z);
-        let r = &pick(i, ep_ref, history, dict, &zero).0;
+        let r = &pick(i, ep_ref, history, dict, &zero).ok_or(Error("endpoint reference past the dictionary"))?.0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -2069,7 +2075,7 @@ fn rebuild_bc6_with(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, history, dict, &zero).1;
+        let rx = &pick(i, ix_ref, history, dict, &zero).ok_or(Error("index reference past the dictionary"))?.1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix { mode, ix: [0; 16] };
         decode_index_set(

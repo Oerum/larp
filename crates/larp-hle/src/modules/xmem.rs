@@ -87,6 +87,50 @@ static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of physical pages allocated and not freed yet.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// `current + by`, stopping at `usize::MAX`. Byte counters below are told
+/// to the title and budget its streaming: wrapping would read as a huge
+/// use (and panic on the plain `+` in debug), so a corrupt balance, from
+/// a double free or a bad header, clamps instead.
+fn saturating_add_bytes(current: usize, by: usize) -> usize {
+    current.saturating_add(by)
+}
+
+/// `current - by`, stopping at 0.
+fn saturating_sub_bytes(current: usize, by: usize) -> usize {
+    current.saturating_sub(by)
+}
+
+/// Adds to a byte counter without wrapping.
+fn counter_add(counter: &AtomicUsize, by: usize) {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(saturating_add_bytes(v, by))
+        })
+        .ok();
+}
+
+/// Subtracts from a byte counter without wrapping.
+fn counter_sub(counter: &AtomicUsize, by: usize) {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(saturating_sub_bytes(v, by))
+        })
+        .ok();
+}
+
+/// The title's own memory: committed private bytes, heap blocks and
+/// physical pages, summed without wrapping.
+fn title_used_total(private: usize, heap: usize, physical: usize) -> usize {
+    saturating_add_bytes(saturating_add_bytes(private, heap), physical)
+}
+
+/// The title's limit: its memory budgets minus what it transferred to
+/// the system, without the sum wrapping or the subtraction underflowing
+/// (the transferred figure can outlive a smaller `standard`).
+fn title_limit_bytes(gpu_optimal: usize, standard: usize, transferred: usize) -> usize {
+    saturating_sub_bytes(saturating_add_bytes(gpu_optimal, standard), transferred)
+}
+
 /// The committed private bytes of `reservations`; a reservation found
 /// released is forgotten and counts nothing.
 ///
@@ -131,11 +175,11 @@ fn committed_private_with(
             }
             let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
             if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
-                committed += next - at;
+                committed = saturating_add_bytes(committed, next.saturating_sub(at));
             }
             at = next;
         }
-        total += committed;
+        total = saturating_add_bytes(total, committed);
         true
     });
     complete.then_some(total)
@@ -218,7 +262,11 @@ fn title_used() -> Option<usize> {
     // `PHYSICAL_BYTES` counts every physical page the title holds, those of
     // its alias pool too, which commit no memory of the process: so this
     // can exceed the process' own committed figure.
-    let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
+    let used = title_used_total(
+        private,
+        HEAP_BYTES.load(Ordering::Relaxed),
+        PHYSICAL_BYTES.load(Ordering::Relaxed),
+    );
     *last = Some((Instant::now(), used));
     Some(used)
 }
@@ -584,6 +632,19 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
+/// The layout a header `[size, align]` at a free must describe, if one
+/// [`layout`] could have written: an alignment it can produce (a power
+/// of two, 16 up to 2^31), a size holding that alignment (the requested
+/// size plus the alignment), and a layout the allocator accepts. A
+/// header failing this is not ours: its size and alignment are not
+/// trusted for the accounting or the deallocation.
+fn header_layout(size: usize, align: usize) -> Option<Layout> {
+    if !align.is_power_of_two() || !(16..=(1usize << 31)).contains(&align) || size < align {
+        return None;
+    }
+    Layout::from_size_align(size, align).ok()
+}
+
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
@@ -665,7 +726,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
-    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+    counter_add(&HEAP_BYTES, layout.size());
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -696,11 +757,22 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        // A header no allocation of ours wrote (a mismatched or foreign
+        // free) describes no layout to account or deallocate with. As
+        // with a null address above and a physical page not held, such a
+        // free counts nothing and frees nothing: the block leaks rather
+        // than a deallocation with an invented layout.
+        let Some(layout) = header_layout(size, align) else {
+            tracing::warn!(
+                address = format_args!("{address:p}"),
+                size,
+                align,
+                "XMemFreeDefault: block header is not one an allocation wrote, not freed"
+            );
+            return;
+        };
+        counter_sub(&HEAP_BYTES, size);
+        dealloc(user.sub(align), layout);
     }
 }
 
@@ -715,6 +787,14 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 // mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+
+fn physical_mapping_size(n: usize) -> Option<usize> {
+    n.checked_mul(PAGE)
+}
+
+fn physical_mapping_end(base: usize, n: usize) -> Option<usize> {
+    physical_mapping_size(n).and_then(|size| base.checked_add(size))
+}
 
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
@@ -1063,7 +1143,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
-    PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
+    counter_add(&PHYSICAL_BYTES, size);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -1090,7 +1170,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
         if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
-            PHYSICAL_BYTES.fetch_sub(PAGE, Ordering::Relaxed);
+            counter_sub(&PHYSICAL_BYTES, PAGE);
         }
     }
     1
@@ -1104,6 +1184,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let Some(end) = physical_mapping_end(base, n) else {
+        return std::ptr::null_mut();
+    };
+    let size = end - base;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
@@ -1139,10 +1223,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
+    let (from, to) = reach(&physical, base, end - base);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
     let _changing = larp_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, size);
     if pages.is_null() {
         return address;
     }
@@ -1293,7 +1377,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         };
         let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
         let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
+            .filter(|&i| {
+                i == 0
+                    || physical_mapping_end(addresses[i - 1] as usize, 1) != Some(addresses[i] as usize)
+                    || clear(i) != clear(i - 1)
+            })
             .count();
         larp_gpu::mapping_note(0, 1);
         larp_gpu::mapping_note(1, n as u64);
@@ -1337,7 +1425,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         let mut run = 1;
         while i + run < n
             && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
+            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
             && clear(i + run) == clear(i)
         {
             run += 1;
@@ -1792,7 +1880,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let own = title.then(title_used).flatten();
     let process = counters.PagefileUsage;
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+        title_limit: title_limit_bytes(gpu_optimal, standard, TRANSFERRED.load(Ordering::Relaxed)),
         title_used: told(own, process, title),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
@@ -1873,6 +1961,23 @@ pub(crate) fn release_module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_mapping_size_rejects_overflow() {
+        assert_eq!(physical_mapping_size(usize::MAX), None);
+        assert_eq!(physical_mapping_end(usize::MAX - PAGE + 1, 2), None);
+    }
+
+    /// A span that ends exactly at the top of the address space fits, so the
+    /// guard must accept it: what it rejects is the overflow, not a base that
+    /// is merely close to `usize::MAX`.
+    #[test]
+    fn physical_mapping_end_accepts_a_span_that_reaches_the_top() {
+        let base = usize::MAX - 2 * PAGE;
+        assert_eq!(physical_mapping_end(base, 2), Some(usize::MAX));
+        // A third page does not fit past the top.
+        assert_eq!(physical_mapping_end(base, 3), None);
+    }
 
     /// A complete walk's total.
     fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
@@ -2113,6 +2218,66 @@ mod tests {
         assert!(HEAP_BYTES.load(Ordering::Relaxed) >= before + 1000);
         XMemFreeDefault(block, 0);
         assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    /// Byte counters saturate instead of wrapping: adding past the top
+    /// stays there, and subtracting past zero (a second free of a block
+    /// already accounted) stops at zero, so usage is never read as a
+    /// huge figure from a wrapped counter.
+    #[test]
+    fn byte_counters_saturate_instead_of_wrapping() {
+        assert_eq!(saturating_add_bytes(5, 3), 8);
+        assert_eq!(saturating_add_bytes(usize::MAX - 1, 1), usize::MAX);
+        assert_eq!(saturating_add_bytes(usize::MAX, 1), usize::MAX);
+        assert_eq!(saturating_sub_bytes(5, 3), 2);
+        assert_eq!(saturating_sub_bytes(3, 5), 0);
+        assert_eq!(saturating_sub_bytes(0, 1), 0);
+
+        let full = AtomicUsize::new(usize::MAX);
+        counter_add(&full, 1);
+        assert_eq!(full.load(Ordering::Relaxed), usize::MAX);
+
+        let counter = AtomicUsize::new(1000);
+        counter_sub(&counter, 1000);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        // The second free counts nothing more: the balance stays at zero.
+        counter_sub(&counter, 1000);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// The figures told to the title saturate in both directions: the
+    /// used sum stops at the top, and a transferred figure larger than
+    /// the budgets (a `standard` since shrunk) leaves a limit of zero.
+    #[test]
+    fn title_figures_saturate_instead_of_wrapping() {
+        assert_eq!(title_used_total(1, 2, 3), 6);
+        assert_eq!(title_used_total(usize::MAX - 1, 1, 1), usize::MAX);
+        assert_eq!(title_used_total(usize::MAX, 1, 1), usize::MAX);
+        assert_eq!(title_limit_bytes(10, 5, 3), 12);
+        assert_eq!(title_limit_bytes(10, 5, 15), 0);
+        assert_eq!(title_limit_bytes(10, 5, 20), 0);
+        assert_eq!(title_limit_bytes(usize::MAX, 1, 0), usize::MAX);
+        assert_eq!(title_limit_bytes(usize::MAX, usize::MAX, usize::MAX), 0);
+    }
+
+    /// Only a header [`layout`] could have written is accepted at a
+    /// free: its alignments and sizes, and no other.
+    #[test]
+    fn only_headers_an_allocation_writes_are_accepted_at_a_free() {
+        assert!(header_layout(16, 16).is_some(), "a zero-size request at the least alignment");
+        assert!(header_layout(1016, 16).is_some(), "1000 requested, plus the alignment");
+        assert!(header_layout(1 << 31, 1 << 31).is_some(), "the greatest alignment");
+        for (size, align) in [
+            (16, 0),
+            (16, 3),
+            (24, 8),
+            (16, 1 << 32),
+            (8, 16),
+            (16, 32),
+            (usize::MAX, 16),
+        ] {
+            assert!(header_layout(size, align).is_none(), "size {size}, align {align}");
+        }
     }
 
     /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from

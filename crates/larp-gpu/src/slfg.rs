@@ -198,8 +198,8 @@ pub(crate) fn buffers() -> u32 {
 /// The folder Streamline is loaded from: `LARP_STREAMLINE_DIR`, else the
 /// first of the usual places that holds the interposer.
 pub fn dir() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(v));
+    if let Some(v) = larp_core::config::env_path("LARP_STREAMLINE_DIR") {
+        return Some(v);
     }
     usual_dirs().into_iter().find(|d| d.join(INTERPOSER).is_file())
 }
@@ -211,8 +211,8 @@ fn usual_dirs() -> Vec<PathBuf> {
         candidates.push(exe_dir.join("streamline"));
         candidates.push(exe_dir.join("dlss"));
     }
-    if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(dlss));
+    if let Some(dlss) = larp_core::config::env_path("LARP_DLSS_PATH") {
+        candidates.push(dlss);
     }
     candidates
 }
@@ -234,8 +234,8 @@ pub struct MissingFile {
 /// verified here: [`init`] does both.
 pub fn find_runtime() -> Result<PathBuf, MissingFile> {
     let Some(dir) = dir().filter(|d| d.join(INTERPOSER).is_file()) else {
-        let searched = match std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
-            Some(v) => vec![PathBuf::from(v)],
+        let searched = match larp_core::config::env_path("LARP_STREAMLINE_DIR") {
+            Some(v) => vec![v],
             None => usual_dirs(),
         };
         return Err(MissingFile { file: INTERPOSER, searched });
@@ -418,6 +418,12 @@ fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
     })
 }
 
+/// Matches Streamline's per-present `setDynamicMFGParams failed` log line on
+/// Wine/dxvk-nvapi, which lacks `NvAPI_D3D_SetReflexSync`.
+fn is_wine_rsync_mfg_noise(text: &str) -> bool {
+    text.contains("setDynamicMFGParams failed")
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -427,6 +433,16 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
+        return;
+    }
+    if is_wine_rsync_mfg_noise(text) && crate::host::on_wine() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                target: "streamline",
+                "{text} (suppressed on subsequent presents: Wine/dxvk-nvapi lacks NvAPI_D3D_SetReflexSync)"
+            );
+        });
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -837,6 +853,60 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Presents in a row with frame generation on at which DLSS-G said it showed
+/// no generated frame ([`quiet_step`]).
+static QUIET: AtomicU32 = AtomicU32::new(0);
+
+/// So many presents in a row with frame generation on and no generated frame
+/// shown: the generator did not start (about ten seconds of play; DLSS-G
+/// shows generated frames from its first presents on).
+const QUIET_PRESENTS: u32 = 600;
+
+/// The count of presents in a row without a generated frame after one more
+/// at which `shown` frames were shown for the title's one, and whether this
+/// present is the one at which it is said ([`QUIET_PRESENTS`], once until a
+/// generated frame is shown again).
+fn quiet_step(quiet: u32, shown: u32) -> (u32, bool) {
+    if shown > 1 {
+        return (0, false);
+    }
+    let quiet = quiet.saturating_add(1);
+    (quiet, quiet == QUIET_PRESENTS)
+}
+
+/// Frame generation is on through Streamline, yet no generated frame has
+/// been shown for [`QUIET_PRESENTS`] presents: whatever answers for DLSS-G
+/// accepted the options and generates nothing. That is what MFG Unlocker
+/// does on RTX 20/30 when its own start fails ("DLSS frame generation could
+/// not start on this GPU", #4478): Streamline says supported, the options
+/// are taken, and every present shows the title's frame alone. Never said
+/// with OptiScaler beside `larp.exe`: the frames are then its generator's,
+/// and DLSS-G's count of them is not its account.
+fn refused(quiet: u32, optiscaler: bool) -> bool {
+    quiet >= QUIET_PRESENTS && !optiscaler
+}
+
+/// What to do about [`refused`], for the log and the menu's status.
+const REFUSED_ADVICE: &str = "with MFG Unlocker on an RTX 20/30 card add OptiScaler (FGInput=dlssg, FGOutput=xefg), or set the frame generator to FSR and remove the unlocker: docs/frame-generation.md";
+
+/// Where the picture is in a back buffer of `size`: the part `bars` (the
+/// window's aspect viewport) covers, or all of it where there are no bars.
+fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
+    bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
+}
+
+/// The back buffer's pixels a viewport covers (the pixels whose centres
+/// are inside it), as Streamline's extent.
+fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
+    let edge = |x: f32| (x - 0.5).ceil().max(0.0) as u32;
+    let (left, top) = (edge(v.TopLeftX), edge(v.TopLeftY));
+    abi::Extent {
+        top,
+        left,
+        width: edge(v.TopLeftX + v.Width).saturating_sub(left),
+        height: edge(v.TopLeftY + v.Height).saturating_sub(top),
+    }
+}
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
@@ -878,9 +948,17 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        // Where the picture is in the back buffer: all of it, or the middle
+        // with bars where the window's aspect differs (`planes::aspect_viewport`).
+        // Untold, DLSS-G lays the depth and vectors over the whole buffer, the
+        // bars included, so they miss the picture and every edge that moves
+        // gets a halo in the generated frames (a 2560x1440 swap chain on a
+        // 3440x1440 monitor: each vector 1.34x too wide).
+        let picture = picture_in(crate::planes::aspect_viewport(size), size);
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -901,13 +979,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             depth_inverted = constants.depth_inverted,
             jitter = ?constants.jitter_offset,
             mvec_scale = ?constants.mvec_scale,
+            picture = ?picture,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
         true
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -915,14 +994,22 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        let keep_limit = kept_limit(buffers());
+        while state.kept.len() > keep_limit {
+            let old = state.kept.remove(0);
+            crate::host::retire(old);
         }
     }
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+/// Keeps enough prior tagged input textures alive to cover the proxy
+/// swapchain depth plus two frames in flight.
+fn kept_limit(swapchain_buffers: u32) -> usize {
+    (swapchain_buffers as usize).saturating_add(2)
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -986,6 +1073,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         if !on {
             FG_PER.store(1, Relaxed);
+            QUIET.store(0, Relaxed);
         }
         return;
     }
@@ -1043,6 +1131,15 @@ pub(crate) fn after_present() {
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
+    QUIET.store(quiet, Relaxed);
+    if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
+        tracing::warn!(
+            presents = quiet,
+            external_unlocker = crate::mfg::external_loaded(),
+            "Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; {REFUSED_ADVICE}"
+        );
+    }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
@@ -1070,6 +1167,7 @@ pub(crate) fn resizing() {
         s.generated = 0;
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
+        QUIET.store(0, Relaxed);
     }
 }
 
@@ -1092,6 +1190,10 @@ pub(crate) fn status() -> Option<String> {
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
+        Some(s) if s.on && refused(QUIET.load(Relaxed), crate::mfg::optiscaler().is_some()) => format!(
+            "DLSS-G through Streamline: {}x asked, but no generated frame is shown (the generator did not start: {REFUSED_ADVICE}).",
+            s.generated + 1
+        ),
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
@@ -1128,6 +1230,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_barred_picture_is_its_part_of_the_back_buffer() {
+        // 2560x1440 shown on 3440x1440: 1905.1 wide, centred.
+        let w = 2560.0 * (2560.0 / 1440.0) / (3440.0 / 1440.0);
+        let v = D3D12_VIEWPORT { TopLeftX: (2560.0 - w) / 2.0, TopLeftY: 0.0, Width: w, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let e = picture_extent(&v);
+        assert_eq!((e.top, e.height), (0, 1440));
+        assert!(e.width == 1905 || e.width == 1906, "{e:?}");
+        assert!(e.left.abs_diff(2560 - e.left - e.width) <= 1, "{e:?}");
+        // 2560x1440 shown on 1920x1200: 1296 high, 72 rows of bar above and below.
+        let v = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 72.0, Width: 2560.0, Height: 1296.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        assert_eq!(picture_extent(&v), abi::Extent { top: 72, left: 0, width: 2560, height: 1296 });
+        // No bars (a matching aspect, or LARP_STRETCH=1): the whole buffer, not an empty extent.
+        assert_eq!(picture_in(None, [2560, 1440]), abi::Extent::sized([2560, 1440]));
+        assert_eq!(picture_in(Some(v), [2560, 1440]), picture_extent(&v));
+        // A viewport over all of it: the whole buffer too.
+        let whole = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 2560.0, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        assert_eq!(picture_extent(&whole), abi::Extent::sized([2560, 1440]));
+    }
+
+    #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {
         let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
         assert!(asks("streamline"));
@@ -1138,6 +1260,29 @@ mod tests {
         for v in ["ngx", "NGX", "", "streamlin", "1"] {
             assert!(!asks(v), "{v:?}");
         }
+    }
+
+    /// #4478: MFG Unlocker's own start failed on an RTX 3070; Streamline
+    /// took the options and every present showed the title's frame alone.
+    #[test]
+    fn a_generator_that_never_shows_a_frame_is_said_once_and_not_with_optiscaler() {
+        let mut quiet = 0;
+        let mut said = 0;
+        for _ in 0..QUIET_PRESENTS * 3 {
+            let (next, say) = quiet_step(quiet, 1);
+            quiet = next;
+            said += u32::from(say);
+        }
+        assert_eq!(said, 1, "said once");
+        assert!(refused(quiet, false));
+        assert!(!refused(quiet, true), "OptiScaler's frames are not in DLSS-G's count");
+        assert!(!refused(QUIET_PRESENTS - 1, false));
+        // DLSS-G says 0 before its first present: counted like 1.
+        assert_eq!(quiet_step(5, 0), (6, false));
+        // A generated frame shown starts the count anew, and it is said again later.
+        assert_eq!(quiet_step(quiet, 3), (0, false));
+        assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
+        assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
     }
 
     #[test]
@@ -1156,5 +1301,26 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
+        assert_eq!(kept_limit(0), 2);
+        assert_eq!(kept_limit(2), 4);
+        assert_eq!(kept_limit(4), 6);
+        assert_eq!(kept_limit(u32::MAX), (u32::MAX as usize).saturating_add(2));
+    }
+
+    #[test]
+    fn suppresses_only_wine_rsync_dynamic_mfg_noise() {
+        assert!(is_wine_rsync_mfg_noise(
+            "[20-14-47][streamline][error][tid:612][3s:687ms:391us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "generic.cpp:1408[setReflexSyncFG] NvAPI_D3D_SetReflexSync(...) failed error -3"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "sl.dlss_g: DLSS Frame Generation present failed"
+        ));
     }
 }

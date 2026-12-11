@@ -18,6 +18,8 @@ fn outputs_are_kept_only_when_their_stamp_names_the_same_defines() {
         assert!(same(&now, Some(&stamp(&now))), "{now:?}");
         // The other set: a release build after a diagnostics build, and the other way.
         assert!(!same(&now, Some(&stamp(&other))), "{now:?} after {other:?}");
+        // The old layout can have counted shaders in the ordinary directory.
+        assert!(!same(&now, Some(&now.join("\n"))));
         // No stamp: outputs of unknown defines.
         assert!(!same(&now, None), "{now:?} with no stamp");
     }

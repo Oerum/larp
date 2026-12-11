@@ -642,19 +642,19 @@ fn rebuild_matches_reference() {
         let mut want = vec![0u8; blocks * block];
         let r_got = match bc {
             1 => {
-                rebuild_bc1(records, &mut got, &t);
+                rebuild_bc1(records, &mut got, &t).unwrap();
                 Ok(())
             }
             3 => {
-                rebuild_bc3(records, &mut got, &t);
+                rebuild_bc3(records, &mut got, &t).unwrap();
                 Ok(())
             }
             4 => {
-                rebuild_bc4(records, &mut got, &t);
+                rebuild_bc4(records, &mut got, &t).unwrap();
                 Ok(())
             }
             5 => {
-                rebuild_bc5(records, &mut got, &t);
+                rebuild_bc5(records, &mut got, &t).unwrap();
                 Ok(())
             }
             6 => rebuild_bc6(records, &mut got, &t),
@@ -837,4 +837,52 @@ fn bcpack_throughput_compare() {
             );
         }
     }
+}
+
+#[test]
+fn pick_returns_same_reference_for_valid_refs() {
+    let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+    let history: [usize; HISTORY] = std::array::from_fn(|i| i);
+    let zero = usize::MAX;
+    for i in 0..HISTORY {
+        assert_eq!(pick(i, 0, &history, &dictionary, &zero), Some(&zero));
+        for r in 1..=i.min(HISTORY) {
+            assert_eq!(
+                pick(i, r, &history, &dictionary, &zero),
+                Some(&history[(i - r) % HISTORY])
+            );
+        }
+        for k in 0..DICTIONARY {
+            let r = i + 1 + k;
+            assert_eq!(
+                pick(i, r, &history, &dictionary, &zero),
+                Some(&dictionary[k])
+            );
+        }
+    }
+}
+
+#[test]
+fn pick_rejects_reference_past_dictionary() {
+    let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+    let history: [usize; HISTORY] = std::array::from_fn(|i| i);
+    let zero = usize::MAX;
+    assert_eq!(pick(0, 300, &history, &dictionary, &zero), None);
+    // The last in-range dictionary reference still resolves.
+    assert_eq!(
+        pick(0, DICTIONARY, &history, &dictionary, &zero),
+        Some(&dictionary[DICTIONARY - 1])
+    );
+}
+
+#[test]
+fn reader_past_end_is_error_not_panic() {
+    let mut r = Reader(&[1, 2, 3]);
+    assert_eq!(r.bytes::<2>().unwrap(), [1, 2]);
+    // Only one byte left: reading two used to panic in split_at.
+    assert!(r.bytes::<2>().is_err());
+    // The failed read consumed nothing.
+    assert_eq!(r.u8().unwrap(), 3);
+    assert!(r.u8().is_err());
+    assert!(r.u16().is_err());
 }

@@ -272,6 +272,41 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Link unchanged blobs first. Only the ones that could not be linked need
+/// room for another copy while the previous version is still committed.
+fn stage_kept(
+    staged: &Path,
+    blobs: &[(&str, Source<'_>)],
+    manifest_len: usize,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    free: impl FnOnce(&Path) -> Option<u64>,
+) -> std::io::Result<()> {
+    let mut needed = (manifest_len as u64).saturating_add(size_of::<u32>() as u64);
+    let mut copies = Vec::new();
+    for (i, (_, source)) in blobs.iter().enumerate() {
+        match source {
+            Source::Data(data) => needed = needed.saturating_add(data.len() as u64),
+            Source::Kept(from) => {
+                let to = staged.join(i.to_string());
+                if link(from, &to).is_err() {
+                    needed = needed.saturating_add(std::fs::metadata(from)?.len());
+                    copies.push((from, to));
+                } else {
+                    step();
+                }
+            }
+        }
+    }
+    if !copies.is_empty() && needed > free(staged).unwrap_or(0) {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    for (from, to) in copies {
+        std::fs::copy(from, to)?;
+        step();
+    }
+    Ok(())
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -290,23 +325,83 @@ fn commit(
         file.write_all(data)?;
         file.sync_all()
     };
-    for (i, (_, source)) in blobs.iter().enumerate() {
-        let path = staged.join(i.to_string());
-        match source {
-            Source::Data(data) => write(path, data)?,
-            // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
-        }
-        step();
-    }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    let manifest = manifest(name, display, &names);
+    stage_kept(
+        &staged, blobs, manifest.len(),
+        |from, to| std::fs::hard_link(from, to), storage::disk_free,
+    )?;
+    for (i, (_, source)) in blobs.iter().enumerate() {
+        if let Source::Data(data) = source {
+            write(staged.join(i.to_string()), data)?;
+            step();
+        }
+    }
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    write(staged.join(MANIFEST), &manifest)?;
     step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     step();
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-save-copy-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let old = root.join("old");
+    std::fs::write(&old, b"keep").unwrap();
+    let blobs = [
+        ("new", Source::Data(b"123")),
+        ("first copy", Source::Kept(old.clone())),
+        ("linked", Source::Kept(old.clone())),
+        ("second copy", Source::Kept(old.clone())),
+    ];
+    let manifest_len = manifest("slot", "", &["new", "first copy", "linked", "second copy"]).len();
+    let link = |_: &Path, to: &Path| {
+        if to.ends_with("2") {
+            // Stand in for a directory entry that needs no new blob data.
+            std::fs::File::create_new(to).map(drop)
+        } else {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    };
+    // The manifest, four-byte blob count, three new bytes and two copies need room.
+    // The successful link costs no additional blob data.
+    let needed = manifest_len as u64 + 4 + 3 + 4 + 4;
+    let staged = root.join("too-small");
+    std::fs::create_dir(&staged).unwrap();
+    let error = stage_kept(&staged, &blobs, manifest_len, link, |_| Some(needed - 1)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert!(!staged.join("1").exists() && !staged.join("3").exists());
+    assert_eq!(std::fs::read(&old).unwrap(), b"keep");
+
+    let staged = root.join("fits");
+    std::fs::create_dir(&staged).unwrap();
+    stage_kept(&staged, &blobs, manifest_len, link, |_| Some(needed)).unwrap();
+    assert_eq!(std::fs::metadata(staged.join("2")).unwrap().len(), 0);
+    for i in [1, 3] {
+        assert_eq!(std::fs::read(staged.join(i.to_string())).unwrap(), b"keep");
+    }
+
+    let staged = root.join("other-volume");
+    std::fs::create_dir(&staged).unwrap();
+    // Across volumes all three kept blobs need copies. Only the destination is short.
+    let error = stage_kept(&staged, &blobs, manifest_len,
+        |_, _| Err(std::io::ErrorKind::CrossesDevices.into()),
+        |dir| Some(if dir == staged { needed } else { u64::MAX }),
+    ).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
+    let error = stage_kept(&staged, &blobs, manifest_len,
+        |_, _| Err(std::io::ErrorKind::CrossesDevices.into()), |_| None,
+    ).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert!(std::fs::read_dir(&staged).unwrap().next().is_none());
+    assert_eq!(std::fs::read(&old).unwrap(), b"keep");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -538,6 +633,8 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
+        // A game save committed: the weather fix counts them (`crate::weather`).
+        crate::weather::saved(&self.name);
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
@@ -1256,7 +1353,9 @@ mod crash_tests {
     }
 
     fn old_state() -> Option<(String, Vec<(String, String)>)> {
-        Some(("one".into(), vec![("a".into(), "old a".into()), ("b".into(), "old b".into())]))
+        Some(("one".into(), vec![
+            ("a".into(), "old a".into()), ("b".into(), "old b".into()), ("d".into(), "kept".into()),
+        ]))
     }
 
     /// Run by the crash test in a child process; does nothing otherwise.
@@ -1280,13 +1379,16 @@ mod crash_tests {
     /// new one.
     #[test]
     fn a_kill_at_any_step_leaves_old_or_new() {
-        let new = Some(("two".into(), vec![("a".into(), "new a".into()), ("c".into(), "new c".into())]));
+        let new = Some(("two".into(), vec![
+            ("a".into(), "new a".into()), ("c".into(), "new c".into()), ("d".into(), "kept".into()),
+        ]));
         for (op, after) in [("update", new), ("delete", None)] {
             let mut seen = (0, 0);
             for stop in 1.. {
                 assert!(stop < 100, "{op}: never finished");
                 let root = scratch("crash");
-                assert_eq!(update(&root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+                let initial = [("a", Some("old a")), ("b", Some("old b")), ("d", Some("kept"))];
+                assert_eq!(update(&root, "one", &initial), S_OK);
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "modules::xgamesave::crash_tests::crash_child", "--nocapture"])
                     .args(["--test-threads=1"])

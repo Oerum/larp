@@ -279,6 +279,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
+    crate::playtime::checkpoint();
     host::exit(code)
 }
 
@@ -303,10 +304,12 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     host::abort()
 }
 
-/// Logs where the host C runtime's `abort` was called from: an exit with
-/// code 3 that the title's own hooks above never see, from inside a host
-/// DLL the title passes through to (its C++ runtime terminating on an
-/// exception nothing catches, a library's own fatal check) or from ours.
+/// Logs where the host C runtime's `abort` was called from: an exit (code 3,
+/// or the fast-fail exception 0xC0000409 when the C runtime reports the
+/// fault, as the Windows C runtime does by default in release builds) that
+/// the title's own hooks above never see, from inside a host DLL the title
+/// passes through to (its C++ runtime terminating on an exception nothing
+/// catches, a library's own fatal check) or from ours.
 /// Under Proton the title vanished this way during its first load with
 /// nothing in any log. The handler returns, and the abort goes on.
 pub fn report_host_aborts() {
@@ -324,17 +327,23 @@ pub fn report_host_aborts() {
             .iter()
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
-        let thread = std::thread::current();
-        larp_loader::log_crash(&format!(
-            "host abort (the process exits with code 3) on thread {:?} ({}): {}",
-            thread.id(),
-            thread.name().unwrap_or("unnamed"),
-            stack.join(" < ")
-        ));
+        larp_loader::log_crash(&host_abort_line(&std::thread::current(), &stack));
     }
     const SIGABRT: i32 = 22;
     // SAFETY: the C runtime's `signal` with a handler of the right type.
     unsafe { signal(SIGABRT, on_abort) };
+}
+
+/// The crash-log line for a host abort on `thread`, its stack innermost
+/// first.
+fn host_abort_line(thread: &std::thread::Thread, stack: &[String]) -> String {
+    format!(
+        "host abort (the process ends with exit code 3, or 0xC0000409 if the C runtime reports \
+         the fault) on thread {:?} ({}): {}",
+        thread.id(),
+        thread.name().unwrap_or("unnamed"),
+        stack.join(" < ")
+    )
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
@@ -363,6 +372,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        crate::playtime::checkpoint();
         super::gameinput::shutdown();
     }
     host::terminate_process(process, code)
@@ -677,13 +687,34 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::wide_to_code_page;
+    use super::{host_abort_line, wide_to_code_page};
 
     #[test]
     fn module_filename_a_uses_the_requested_ansi_code_page() {
         assert_eq!(
             wide_to_code_page("C:\\Larp\\café.exe", 1252),
             b"C:\\Larp\\caf\xe9.exe"
+        );
+    }
+
+    #[test]
+    fn host_abort_line_names_both_ways_the_process_ends() {
+        let stack = ["larp.exe+0x10".to_owned(), "ucrtbase.dll+0x20".to_owned()];
+        let victim = std::thread::Builder::new().name("victim".to_owned());
+        let (line, id) = victim
+            .spawn(move || {
+                let thread = std::thread::current();
+                (host_abort_line(&thread, &stack), thread.id())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "host abort (the process ends with exit code 3, or 0xC0000409 if the C runtime \
+                 reports the fault) on thread {id:?} (victim): larp.exe+0x10 < ucrtbase.dll+0x20"
+            )
         );
     }
 }

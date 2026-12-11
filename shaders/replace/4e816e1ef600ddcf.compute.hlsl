@@ -1674,7 +1674,7 @@ void comp_main()
             RayDesc _ray1 = {float3(asfloat(_3107), asfloat(_3103), asfloat(_3099)), 0.0f, float3(asfloat(_2906), asfloat(_2907), asfloat(_2919)), asfloat(_3684)};
             if (_2162 && ray_valid(_ray1))
             {
-                _q1.TraceRayInline(_scene0, 21u, 192u, _ray1);
+                _q1.TraceRayInline(_scene0, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, _ray1);
                 while (_q1.Proceed())
                 {
                 }
