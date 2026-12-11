@@ -4316,4 +4316,86 @@ mod gpu {
             );
         }
     }
+
+    /// `v_readfirstlane_b32` after the guard's ballot is already cached (`s_bcnt1_i32_b64 vcc`
+    /// first, so the lowering takes the `wave64_ballots` hit, not the paired exchange): the
+    /// console lane of the first lane in EXEC, lane 0's value when EXEC is empty in both
+    /// 32-lane halves, in the other half's lane only when the lower half has none.
+    #[test]
+    fn p4_4_wave64_readfirstlane_cached_ballot_exec_halves() {
+        let _gpu_lock = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sop1 = |op: u32, sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(src0)
+        };
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        // `vcc` = `cmp` of s0 and v0; the count of vcc first (caches the ballot), then the
+        // first lane's v0 under that EXEC; result = first | count << 8.
+        let body = |cmp: u32| -> Vec<u32> {
+            vec![
+                vopc(cmp, 0, 0),              // v_cmp_?_u32 vcc, s0, v0
+                s_and_saveexec_vcc64(20),     // s_and_saveexec_b64 s[20:21], vcc
+                sop1(0x10, 23, 106),          // s_bcnt1_i32_b64 s23, vcc (fills the ballot cache)
+                vop1(0x002, 22, vgpr(0)),     // v_readfirstlane_b32 s22, v0 (cache hit)
+                sop1(0x04, 126, 20),          // s_mov_b64 exec, s[20:21]
+                sop2(0x1E, 23, 23, 128 + 8),  // s_lshl_b32 s23, s23, 8
+                sop2(0x10, 22, 22, 23),       // s_or_b32 s22, s22, s23
+                vop1(0x001, 0, sgpr(22)),     // v_mov_b32 v0, s22
+            ]
+        };
+        struct ResetWave32(Option<bool>);
+        impl Drop for ResetWave32 {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wave_reset = ResetWave32(lower::TEST_HOST_WAVE32.replace(Some(true)));
+        // s0 <= v0 (0xC3): lanes s0..63; s0 > v0 (0xC4): lanes 0..s0-1.
+        let ge = super::super::shader::recording(|| {
+            build_cs_with(&body(0xC3), false, [64, 1, 1], true, false)
+        })
+        .0;
+        let lt = super::super::shader::recording(|| {
+            build_cs_with(&body(0xC4), false, [64, 1, 1], true, false)
+        })
+        .0;
+        let ge_cases = [[10u32, 0, 0, 0], [40, 0, 0, 0], [64, 0, 0, 0]];
+        // both halves: lane 10, 54 lanes; upper half only: lane 40, 24 lanes; none: lane 0
+        let ge_expected = [10u32 | (54 << 8), 40 | (24 << 8), 0];
+        let lt_cases = [[20u32, 0, 0, 0], [0, 0, 0, 0], [64, 0, 0, 0]];
+        // lower half only: lane 0, 20 lanes; none: lane 0, 0 lanes; all: lane 0, 64 lanes
+        let lt_expected = [20u32 << 8, 0, 64 << 8];
+        let host = match device(false) {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let supports_wave32 = unsafe {
+            host.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    std::ptr::from_mut(&mut opts1).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                )
+                .is_ok()
+        } && opts1.WaveLaneCountMin <= 32
+            && opts1.WaveLaneCountMax >= 32;
+        if !supports_wave32 {
+            return;
+        }
+        let got = run(&host, &ge, &ge_cases, None).expect("cached readfirstlane, s0 <= v0");
+        assert_eq!(got, ge_expected, "cached-ballot readfirstlane, lanes s0..63");
+        let got = run(&host, &lt, &lt_cases, None).expect("cached readfirstlane, s0 > v0");
+        assert_eq!(got, lt_expected, "cached-ballot readfirstlane, lanes 0..s0");
+    }
 }

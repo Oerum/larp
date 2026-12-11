@@ -19,8 +19,10 @@
 //! buffers whose taker writes every byte it reads later are cut here: upload
 //! memory the CPU fills, read-back buffers a copy fills, ray tracing's
 //! structures, scratch, decoded inputs, instance arrays and compacted sizes
-//! (zeroed by their maker), and a list's indirect arguments. Host copies of
-//! title memory, which are read where nothing was written, stay committed
+//! (zeroed by their maker), a list's indirect arguments, and buffer objects'
+//! uploaded copies, whose every byte of the object goes up before their
+//! first use (`crate::shadow`'s `Shadow::uploaded_copy`). Other host copies
+//! of title memory, which are read where nothing was written, stay committed
 //! (the fed graphics heap's is placed over a heap of its own, new and
 //! zeroed: `Host::uav_buffer_in_heap`).
 //!
@@ -719,6 +721,51 @@ mod tests {
             assert_eq!(creation.begin(unexpected_clock), None);
             assert_eq!(other_kind.begin(unexpected_clock), Some(0));
         }
+    }
+
+    /// A buffer object's uploaded copy (`crate::shadow`'s
+    /// `Shadow::uploaded_copy`) as it asks for it: a card-heap piece in the
+    /// copies' pool with unordered access, of the asked width, given back
+    /// when the host destroys it and then taken by the next one; a copy past
+    /// the largest piece is left to the caller, which commits it. Skipped
+    /// without a D3D12 device.
+    #[test]
+    fn uploaded_copies_are_card_heap_pieces_up_to_the_largest() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12CreateDevice,
+        };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        let copy = |size| {
+            buffer(
+                &device,
+                Kind::Card,
+                crate::hostmem::Pool::Copies,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        };
+        for size in [STEP, 3 * STEP, MOST] {
+            let placed = copy(size).expect("placed in a card heap");
+            // SAFETY: a live buffer.
+            let desc = unsafe { placed.GetDesc() };
+            assert_eq!(desc.Width, size);
+            assert!(desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+            // SAFETY: as above.
+            let at = unsafe { placed.GetGPUVirtualAddress() };
+            drop(placed);
+            let again = copy(size).expect("placed again");
+            // SAFETY: as above.
+            assert_eq!(unsafe { again.GetGPUVirtualAddress() }, at, "the piece given back is taken again");
+        }
+        assert!(copy(MOST + STEP).is_none(), "past the largest piece: committed by the caller");
     }
 
     #[test]

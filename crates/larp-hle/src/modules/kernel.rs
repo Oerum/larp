@@ -450,28 +450,41 @@ struct TitleArgs {
 
 static TITLE_ARGS: std::sync::OnceLock<TitleArgs> = std::sync::OnceLock::new();
 
+/// Builds the value in `cell` on the first call only: `get_or_init` never
+/// runs a later call's closure, so a repeat [`set_title_args`] allocates
+/// nothing (the title-args test counts builds to pin this).
+fn init_once<T>(cell: &std::sync::OnceLock<T>, build: impl FnOnce() -> T) -> &T {
+    cell.get_or_init(build)
+}
+
 /// The title's executable and the arguments given for it. Set once, before
 /// the title starts; without it the title reads ours from the host's C
 /// runtime, where its first argument is our subcommand (the title compares
 /// `argv[1]` alone with `-skipToIIS`, title+0x2216220).
 pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
-    let strings: Vec<*mut std::ffi::c_char> = std::iter::once(exe.to_string_lossy().into_owned())
-        .chain(args.iter().cloned())
-        .filter_map(|arg| std::ffi::CString::new(arg).ok())
-        .map(std::ffi::CString::into_raw)
-        .collect();
-    let argc = Box::leak(Box::new(strings.len() as i32));
-    // The vector ends with a null pointer, as the C runtime's does.
-    let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
-        strings
-            .into_iter()
-            .chain(std::iter::once(std::ptr::null_mut()))
-            .collect(),
-    );
-    let argv = Box::leak(Box::new(vector.as_mut_ptr()));
-    let _ = TITLE_ARGS.set(TitleArgs {
-        argc: std::ptr::from_mut(argc) as usize,
-        argv: std::ptr::from_mut(argv) as usize,
+    // Set once: `init_once` runs the building closure exactly once, so
+    // concurrent repeat calls neither race a check-then-set nor allocate
+    // and leak a losing set of strings/vector into the process.
+    init_once(&TITLE_ARGS, || {
+        let strings: Vec<*mut std::ffi::c_char> =
+            std::iter::once(exe.to_string_lossy().into_owned())
+                .chain(args.iter().cloned())
+                .filter_map(|arg| std::ffi::CString::new(arg).ok())
+                .map(std::ffi::CString::into_raw)
+                .collect();
+        let argc = Box::leak(Box::new(strings.len() as i32));
+        // The vector ends with a null pointer, as the C runtime's does.
+        let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
+            strings
+                .into_iter()
+                .chain(std::iter::once(std::ptr::null_mut()))
+                .collect(),
+        );
+        let argv = Box::leak(Box::new(vector.as_mut_ptr()));
+        TitleArgs {
+            argc: std::ptr::from_mut(argc) as usize,
+            argv: std::ptr::from_mut(argv) as usize,
+        }
     });
 }
 
@@ -716,5 +729,47 @@ mod tests {
                  reports the fault) on thread {id:?} (victim): larp.exe+0x10 < ucrtbase.dll+0x20"
             )
         );
+    }
+
+    #[test]
+    fn title_args_are_set_once() {
+        super::set_title_args(
+            std::path::Path::new(r"C:\first\game.exe"),
+            &["-skipToIIS".to_owned()],
+        );
+        super::set_title_args(std::path::Path::new(r"C:\second\game.exe"), &[]);
+        let argc = super::__p___argc();
+        assert!(!argc.is_null());
+        assert_eq!(unsafe { *argc }, 2);
+        let argv = super::__p___argv();
+        assert!(!argv.is_null());
+        let first = unsafe { **argv };
+        assert!(!first.is_null());
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(first) }.to_string_lossy(),
+            r"C:\first\game.exe"
+        );
+    }
+
+    /// The losing closure never runs: counting builds proves a repeat
+    /// `set_title_args` allocates nothing, which the first-call-wins
+    /// assertion above cannot (the old allocate-then-set code leaked the
+    /// second build while still keeping the first).
+    #[test]
+    fn repeat_title_args_builds_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cell = std::sync::OnceLock::new();
+        let builds = AtomicUsize::new(0);
+        let first = super::init_once(&cell, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            2
+        });
+        let second = super::init_once(&cell, || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            1
+        });
+        assert_eq!(*first, 2);
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
     }
 }

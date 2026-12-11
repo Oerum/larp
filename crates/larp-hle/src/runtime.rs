@@ -105,7 +105,17 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
+        // The manifest may spell the id with a `0x` prefix or with spaces
+        // inside it (`0x0000 1234`); both used to fail the parse and the
+        // title silently became id 0.
+        let id = get("Game/TitleId").and_then(|v| {
+            let digits: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            let digits = digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+                .unwrap_or(&digits);
+            u32::from_str_radix(digits, 16).ok()
+        });
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
@@ -125,6 +135,34 @@ impl Title {
     /// the saves.
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
+    }
+}
+
+#[cfg(test)]
+mod title_id_tests {
+    use super::*;
+
+    /// A `TitleId` spelled with a `0x` prefix (or with spaces inside it) is
+    /// still the id it names, not 0.
+    #[test]
+    fn a_prefixed_or_spaced_title_id_is_the_id_it_names() {
+        let prefixed = Title::from_manifest("<Game><TitleId>0x00001234</TitleId></Game>");
+        assert_eq!(prefixed.id, 0x1234);
+        assert_eq!(format!("{:08X}", prefixed.id), "00001234");
+
+        let spaced = Title::from_manifest("<Game><TitleId>0x0000 1234</TitleId></Game>");
+        assert_eq!(spaced.id, 0x1234);
+
+        let upper = Title::from_manifest("<Game><TitleId>0X00001234</TitleId></Game>");
+        assert_eq!(upper.id, 0x1234);
+
+        // A well-formed manifest is unchanged.
+        let plain = Title::from_manifest("<Game><TitleId>00001234</TitleId></Game>");
+        assert_eq!(plain.id, 0x1234);
+
+        // A body that is not hex at all still leaves the id 0.
+        let junk = Title::from_manifest("<Game><TitleId>not hex</TitleId></Game>");
+        assert_eq!(junk.id, 0);
     }
 }
 

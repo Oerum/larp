@@ -174,8 +174,18 @@ pub fn loop_limit() -> u32 {
 pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
+        cfg!(feature = "diagnostics") && loop_report_enabled(std::env::var_os("LARP_LOOP_REPORT").as_deref())
     })
+}
+
+/// Whether `LARP_LOOP_REPORT`'s value `value` enables the report: any set
+/// value other than `0` (the documented literal) once its surrounding
+/// whitespace is gone -- which cmd keeps, so `set LARP_LOOP_REPORT=0 && ...`
+/// stores `"0 "` and must still disable. A value that is not text is not
+/// the literal `0` either, so it enables, as any other set value does;
+/// unset does not.
+fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v.to_str().is_none_or(|s| s.trim() != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -1234,4 +1244,47 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loop_report_enabled;
+    use std::ffi::OsStr;
+
+    fn enabled(value: &str) -> bool {
+        loop_report_enabled(Some(OsStr::new(value)))
+    }
+
+    #[test]
+    fn loop_report_is_disabled_only_by_trimmed_zero() {
+        // Unset, and the literal `0` -- with the trailing space cmd keeps
+        // (`set LARP_LOOP_REPORT=0 && ...` stores `"0 "`) gone -- disable.
+        assert!(!loop_report_enabled(None), "unset");
+        for value in ["0", "0 ", " 0", " 0\r"] {
+            assert!(!enabled(value), "{value:?} should disable the loop report");
+        }
+        // Any other set value enables it, as documented -- the literal `0`
+        // is the only off word here, so even `off` and the empty value do.
+        for value in ["1", "", "00", "0 0", "off"] {
+            assert!(enabled(value), "{value:?} should enable the loop report");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loop_report_is_enabled_by_a_value_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        // Not the literal `0`, so it enables, as any other set value does.
+        assert!(loop_report_enabled(Some(OsStr::from_bytes(b"0\xFF"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loop_report_is_enabled_by_a_value_that_is_not_utf16_text() {
+        use std::os::windows::ffi::OsStringExt;
+        // `0` with a lone surrogate in it: not the literal `0`, so it
+        // enables, as any other set value does.
+        let value = std::ffi::OsString::from_wide(&[0x30, 0xD800]);
+        assert!(loop_report_enabled(Some(&value)));
+    }
 }
